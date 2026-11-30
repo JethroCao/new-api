@@ -1,11 +1,17 @@
 const SEEDANCE_20 = { resolutions: ["720p", "1080p", "2160p"], minSeconds: 4, maxSeconds: 15, images: 9, videos: 3, audios: 3, references: 12, audioNeedsVisual: true };
 const SEEDANCE_20_720P = { ...SEEDANCE_20, resolutions: ["720p"], defaultResolution: "720p" };
+const UPSCALE = "Upscale";
+const UPSCALE_MAX_MS = 300000;
+// Account rates verified on 2026-11-24, in ten-thousandths of a credit/second.
+const UPSCALE_RATES = { "1080p": 9375, "1440p": 18750, "2160p": 37500 };
+const UPSCALE_PROOF = "_ustori_upscale_probe";
 const MODELS = {
   "Seedance-2.0": SEEDANCE_20,
   "Seedance-2.0-Fast": SEEDANCE_20_720P,
   "Seedance-2.0-mini": SEEDANCE_20_720P,
   "Seedance-2.5": { resolutions: ["480p", "720p", "1080p"], minSeconds: 4, maxSeconds: 30, images: 30, videos: 10, audios: 10, references: 50 },
   "Wan-3.0": { resolutions: ["480p", "720p", "1080p"], defaultResolution: "1080p", minSeconds: 2, maxSeconds: 30, images: 10, videos: 5, audios: 5, references: 20 },
+  [UPSCALE]: { resolutions: Object.keys(UPSCALE_RATES) },
 };
 const ASPECT_RATIOS = ["1:1", "3:4", "16:9", "4:3", "9:16", "21:9"];
 const SIZES = {
@@ -28,13 +34,17 @@ const CREDIT_RATES = {
   "Wan-3.0": { "480p": 300, "720p": 600, "1080p": 1200 },
 };
 const CREDIT_BILLING = "ustori_credits_v1";
+const probeKey = {
+  type: "string", format: "password", minLength: 32, maxLength: 128,
+  title: { en: "Media probe signing key", zh: "媒体探测签名密钥" },
+};
 
 export const meta = {
   apiVersion: 1,
   key: "ustori",
   name: "UStori Video",
   icon: "text:US",
-  version: "1.1.1",
+  version: "1.2.0",
   author: { name: "Nexora" },
   description: { en: "Video generation through the UStori API", zh: "通过 UStori API 生成视频" },
   baseUrl: "https://platform.ustori.com",
@@ -43,9 +53,15 @@ export const meta = {
   models: Object.keys(MODELS),
   fetchMode: "per_task",
   protocols: ["openai_video"],
+  scope: { models: [UPSCALE] },
+  configSchema: { type: "object", properties: {
+    probeUrl: { type: "string", format: "url", title: { en: "Source metadata endpoint", zh: "源视频元数据地址" } },
+    probeKey,
+  } },
+  channelConfig: { type: "object", properties: { probeKey } },
   usageSchema: {
     credits: { type: "number", unit: "credit", description: { en: "UStori credit unit price", zh: "UStori 积分单价" } },
-    resolution: { enum: ["480p", "720p", "1080p", "2160p"], description: { en: "Output video resolution", zh: "输出视频分辨率" } },
+    resolution: { enum: ["480p", "720p", "1080p", "1440p", "2160p"], description: { en: "Output video resolution", zh: "输出视频分辨率" } },
     video_input: { enum: ["none", "video"], description: { en: "Reference video input", zh: "参考视频输入" } },
   },
 };
@@ -70,7 +86,82 @@ function mediaURL(value, field) {
   return value;
 }
 
+function normalizeUpscale(request) {
+  if (!request || typeof request !== "object" || Array.isArray(request)) throw new Error("JSON object required");
+  for (const key of Object.keys(request)) {
+    if (!["model", "resolution", "videos", UPSCALE_PROOF].includes(key)) throw new Error("Unsupported Upscale field: " + key);
+  }
+  const resolution = request.resolution;
+  if (typeof resolution !== "string" || !Object.hasOwn(UPSCALE_RATES, resolution)) throw new Error("Upscale resolution must be 1080p, 1440p, or 2160p");
+  if (!Array.isArray(request.videos) || request.videos.length !== 1) throw new Error("Upscale requires exactly one source video");
+  const url = mediaURL(request.videos[0], "Source video");
+  if (!/^https:\/\//i.test(url)) throw new Error("Upscale source video must use HTTPS");
+  const input = { resolution, videos: [url] };
+  // Initial route detection can run before ingress. The billing hook requires
+  // and verifies the proof after ingress, before the host reserves or submits.
+  if (request[UPSCALE_PROOF] !== undefined) input[UPSCALE_PROOF] = request[UPSCALE_PROOF];
+  return { input, mode: "upscale" };
+}
+
+function upscaleProbeSignature(key, input, durationMs, issuedAt) {
+  return utils.hmacSHA256(JSON.stringify([UPSCALE, input.videos[0], input.resolution, durationMs, issuedAt]), key);
+}
+
+function verifiedUpscaleSeconds(ctx, input) {
+  const key = ctx.config?.probeKey;
+  if (!key || key.length < 32) throw new Error("Configure Upscale media probe verification on the channel");
+  const proof = input[UPSCALE_PROOF];
+  const now = utils.unixNow();
+  if (!Number.isSafeInteger(proof?.durationMs) || proof.durationMs < 1 || proof.durationMs > UPSCALE_MAX_MS ||
+      !Number.isSafeInteger(proof.issuedAt) || proof.issuedAt > now + 5 || now - proof.issuedAt > 120 ||
+      typeof proof.signature !== "string" || !/^[a-f0-9]{64}$/.test(proof.signature)) {
+    throw new Error("Upscale source duration must be verified before submission");
+  }
+  const expected = upscaleProbeSignature(key, input, proof.durationMs, proof.issuedAt);
+  let mismatch = 0;
+  for (let i = 0; i < expected.length; i++) mismatch |= expected.charCodeAt(i) ^ proof.signature.charCodeAt(i);
+  if (mismatch) throw new Error("Upscale source duration proof does not match the request");
+  return Math.ceil(proof.durationMs / 1000);
+}
+
+export function ingress(ctx, request) {
+  const model = ctx.upstreamModel || ctx.model;
+  if (ctx.format !== "task" || typeof model !== "string" || model.toLowerCase() !== "upscale") return { action: "continue" };
+  const reject = (message) => ({ action: "reject", code: "ustori.upscale_source", message });
+  let input;
+  try {
+    ({ input } = normalizeUpscale(request.body));
+  } catch (err) {
+    return reject(err.message);
+  }
+  const { probeUrl, probeKey: key } = ctx.config;
+  if (!probeUrl || !key || key.length < 32) return reject("Configure the Upscale media probe in request processing");
+  let reply;
+  try {
+    reply = utils.fetch({ url: probeUrl, method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: input.videos[0] }) });
+  } catch {
+    return reject("Upscale source video could not be verified");
+  }
+  const video = reply.body;
+  if (reply.status !== 200 || !Number.isSafeInteger(video?.durationMs) || video.durationMs < 1 || video.durationMs > UPSCALE_MAX_MS ||
+      !Number.isSafeInteger(video.width) || video.width < 1 || !Number.isSafeInteger(video.height) || video.height < 1 ||
+      !Number.isFinite(video.fps) || video.fps <= 0 || video.fps >= 60) {
+    return reject("Upscale requires a readable source video of up to 300 seconds at less than 60 FPS");
+  }
+  if (Math.min(video.width, video.height) >= parseInt(input.resolution, 10)) {
+    return reject("Upscale target resolution must be higher than the source resolution");
+  }
+  const issuedAt = utils.unixNow();
+  const durationMs = video.durationMs;
+  return { action: "continue", effects: [{ type: "json.patch", ops: [{
+    op: "add", path: "/" + UPSCALE_PROOF,
+    value: { durationMs, issuedAt, signature: upscaleProbeSignature(key, input, durationMs, issuedAt) },
+  }] }] };
+}
+
 function normalizeInput(request, model) {
+  if (model === UPSCALE) return normalizeUpscale(request);
   if (!request || typeof request !== "object" || Array.isArray(request)) throw new Error("JSON object required");
   for (const key of Object.keys(request)) {
     if (!INPUT_FIELDS.includes(key)) throw new Error("Unsupported UStori video field: " + key);
@@ -176,11 +267,14 @@ function videoURLs(data) {
 
 export function buildSubmitRequest(ctx) {
   if (!ctx.publicTaskId) throw new Error("Gateway task ID required for UStori idempotency");
+  const model = modelName(ctx.upstreamModel || ctx.model);
+  const input = ctx.requestBody;
+  if (model === UPSCALE) verifiedUpscaleSeconds(ctx, input);
   return {
     url: tasksURL(ctx),
     method: "POST",
     headers: { Authorization: "Bearer " + ctx.apiKey, "Content-Type": "application/json", "Idempotency-Key": ctx.publicTaskId },
-    body: { model: modelName(ctx.upstreamModel || ctx.model), input: ctx.requestBody },
+    body: { model, input: model === UPSCALE ? { resolution: input.resolution, videos: input.videos } : input },
   };
 }
 
@@ -239,6 +333,7 @@ function finalBillingIssue(body) {
     if (amount != null && credits !== amount / 100000) return { status: "invalid", code: "ustori_billing_receipt_conflict", message: "UStori 返回的积分与旧金额字段不一致，无法确认最终费用" };
     return null;
   }
+  if (body.model_name === UPSCALE) return { status: "pending", code: "ustori_billing_amount_pending", message: "UStori 已标记扣款，正在等待实际扣费积分" };
   if (amount == null) return { status: "pending", code: "ustori_billing_amount_pending", message: "UStori 已标记扣款，正在等待实际扣款金额" };
   if (version == null) return { status: "pending", code: "ustori_billing_version_pending", message: "UStori 已标记扣款，正在等待计费版本以确认金额单位" };
   return null;
@@ -288,6 +383,11 @@ export function extractUsage(ctx) {
   if (ctx.usagePurpose === "billing_ratios") throw new Error("Configure a credit billing expression for this UStori model");
   const input = ctx.requestBody;
   const model = modelName(ctx.upstreamModel || ctx.model);
+  if (model === UPSCALE) {
+    const seconds = verifiedUpscaleSeconds(ctx, input);
+    const rate = UPSCALE_RATES[input.resolution];
+    return { credits: Math.ceil(seconds * rate / 1000) / 10, resolution: input.resolution, video_input: "video" };
+  }
   const spec = MODELS[model];
   const seconds = input.duration === -1 && model === "Wan-3.0" ? spec.maxSeconds : input.duration;
   const rate = CREDIT_RATES[model][input.resolution];

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -17,8 +19,12 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel"
 	adaptor "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -34,7 +40,7 @@ func TestUStoriVideoPlugin(t *testing.T) {
 	plugin, err := registry.Register(string(source), jsplugin.Options{})
 	require.NoError(t, err)
 	assert.Equal(t, "ustori", plugin.Meta.Key)
-	for _, name := range []string{"Seedance-2.0", "Seedance-2.0-Fast", "Seedance-2.0-mini", "Seedance-2.5", "Wan-3.0"} {
+	for _, name := range []string{"Seedance-2.0", "Seedance-2.0-Fast", "Seedance-2.0-mini", "Seedance-2.5", "Wan-3.0", "Upscale"} {
 		_, found := registry.Generation().LookupEndpoint(http.MethodPost, "/v1/videos", name)
 		assert.True(t, found, name)
 	}
@@ -201,6 +207,196 @@ func TestUStoriVideoPlugin(t *testing.T) {
 		assert.Equal(t, "https://cdn.example/first.mp4", value.(map[string]any)["video_url"])
 		assert.NotContains(t, value, "id")
 	})
+}
+
+func TestUStoriUpscale(t *testing.T) {
+	const sourceURL = "https://media.example/source.mp4?signature=local-test"
+	const key = "local-fixture-signing-key-0000000000"
+	const video = "local mock video"
+	source, err := os.ReadFile("plugin.js")
+	require.NoError(t, err)
+	plugin, err := jsplugin.DefaultRegistry.Register(string(source), jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key)) })
+	service.InitHttpClient()
+
+	var submits, queries atomic.Int32
+	var mockURL string
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /probe":
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			assert.Empty(t, r.Header.Get("Authorization"))
+			if strings.Contains(string(body), "too-long.mp4") {
+				fmt.Fprint(w, `{"durationMs":300001,"width":1280,"height":720,"fps":24}`)
+				return
+			}
+			if strings.Contains(string(body), "already-1080p.mp4") {
+				fmt.Fprint(w, `{"durationMs":10000,"width":1920,"height":1080,"fps":24}`)
+				return
+			}
+			assert.JSONEq(t, `{"url":"`+sourceURL+`"}`, string(body))
+			fmt.Fprint(w, `{"durationMs":10201,"width":1280,"height":720,"fps":24}`)
+		case "POST /api/v1/tasks":
+			submits.Add(1)
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			assert.Equal(t, "Bearer fake-vendor-key", r.Header.Get("Authorization"))
+			assert.Equal(t, "task_upscale", r.Header.Get("Idempotency-Key"))
+			assert.JSONEq(t, `{"model":"Upscale","input":{"videos":["`+sourceURL+`"],"resolution":"2160p"}}`, string(body))
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, `{"id":"upscale-upstream","status":"queued"}`)
+		case "GET /api/v1/tasks/upscale-upstream":
+			assert.Equal(t, "Bearer fake-vendor-key", r.Header.Get("Authorization"))
+			extra := `"billing_status":"charged","charged_credits":"40.8"`
+			if queries.Add(1) == 1 {
+				extra = `"billing_status":"charged","charged_amount":4080000,"billing_rule_version":"discount_cent_v1"`
+			}
+			fmt.Fprintf(w, `{"id":"upscale-upstream","model_name":"Upscale","status":"completed","result":{"videos":[%q]},%s}`, mockURL+"/result.mp4", extra)
+		case "GET /result.mp4":
+			assert.Empty(t, r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "video/mp4")
+			fmt.Fprint(w, video)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mock.Close)
+	mockURL = mock.URL
+
+	instances := fmt.Sprintf(`[{"id":"upscale-probe","name":"Probe","plugin":"ustori","enabled":true,"global":true,"models":["Upscale"],"config":{"probeUrl":%q,"probeKey":%q}}]`, mock.URL+"/probe", key)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
+	})
+
+	for url, message := range map[string]string{
+		"https://media.example/too-long.mp4":      "up to 300 seconds",
+		"https://media.example/already-1080p.mp4": "higher than the source",
+		"http://media.example/source.mp4":         "must use HTTPS",
+	} {
+		body := fmt.Sprintf(`{"model":"Upscale","resolution":"1080p","videos":[%q]}`, url)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		_, _, _, apiErr := requestplugin.SubmitIngress(c, kittypes.RelayFormatTask, "Upscale")
+		require.NotNil(t, apiErr)
+		assert.Contains(t, apiErr.Error(), message)
+	}
+
+	for _, tc := range []struct {
+		resolution string
+		estimate   float64
+		quota      int
+	}{
+		{"1080p", 10.4, 520000},
+		{"1440p", 20.7, 1035000},
+		{"2160p", 41.3, 2065000},
+	} {
+		t.Run(tc.resolution, func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"Upscale","resolution":%q,"videos":[%q],"_ustori_upscale_probe":{"durationMs":1}}`, tc.resolution, sourceURL)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			changed, _, _, apiErr := requestplugin.SubmitIngress(c, kittypes.RelayFormatTask, "Upscale")
+			require.Nil(t, apiErr)
+			require.True(t, changed)
+			stored, err := common.GetBodyStorage(c)
+			require.NoError(t, err)
+			var patched map[string]any
+			require.NoError(t, common.DecodeJson(stored, &patched))
+			pctx := jsplugin.ProtocolRequestContext{
+				RouteRequestContext: jsplugin.RouteRequestContext{Body: map[string]any{"kind": "json", "value": patched}},
+				Protocol:            "openai_video", Operation: "create", Model: "Upscale", UpstreamModel: "Upscale",
+			}
+			decoded, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, pctx.JSValue())
+			require.NoError(t, err)
+			input := decoded.(map[string]any)["requestBody"].(map[string]any)
+			driver := map[string]any{"model": "Upscale", "requestBody": input, "publicTaskId": "task_upscale",
+				"config": map[string]any{"probeKey": key}, "baseUrl": mock.URL, "apiKey": "fake-vendor-key", "usagePurpose": "facts"}
+			facts, err := plugin.Engine.Call(t.Context(), "extractUsage", driver)
+			require.NoError(t, err)
+			usage := facts.(map[string]any)
+			require.EqualValues(t, tc.estimate, usage["credits"])
+			assert.Equal(t, "video", usage["video_input"])
+			assert.Zero(t, submits.Load(), "the trusted duration and reservation are computed before submission")
+			snap := &billingexpr.BillingSnapshot{TaskUsageBilling: true, ExprString: `u("credits") * 0.1`,
+				GroupRatio: 1, QuotaPerUnit: 500000, UsageFacts: usage}
+			reserved, _, err := service.EvaluateTaskCompletionUsage(snap, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.quota, reserved.ActualQuotaAfterGroup)
+
+			// A different URL, resolution, bogus time, or missing ingress
+			// cannot reserve credits from a proof meant for another input.
+			for field, value := range map[string]any{"resolution": "480p", "videos": []any{"https://example.org/different.mp4"}, "_ustori_upscale_probe": nil} {
+				original := input[field]
+				input[field] = value
+				_, err = plugin.Engine.Call(t.Context(), "extractUsage", driver)
+				assert.ErrorContains(t, err, "Upscale source duration")
+				input[field] = original
+			}
+			if tc.resolution != "2160p" {
+				return
+			}
+			request, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", driver)
+			require.NoError(t, err)
+			descriptor := request.(map[string]any)
+			wire, err := common.Marshal(descriptor["body"])
+			require.NoError(t, err)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, descriptor["url"].(string), bytes.NewReader(wire))
+			require.NoError(t, err)
+			for name, value := range descriptor["headers"].(map[string]any) {
+				req.Header.Set(name, value.(string))
+			}
+			resp, err := mock.Client().Do(req)
+			require.NoError(t, err)
+			var ack map[string]any
+			require.NoError(t, common.DecodeJson(resp.Body, &ack))
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusAccepted, resp.StatusCode)
+			parsed, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", driver, map[string]any{"statusCode": resp.StatusCode, "body": ack})
+			require.NoError(t, err)
+			result := parsed.(map[string]any)
+			state, err := common.Marshal(result["state"])
+			require.NoError(t, err)
+			task := &model.Task{TaskID: "task_upscale", PrivateData: model.TaskPrivateData{UpstreamTaskID: result["taskId"].(string), PluginState: state}}
+			host := adaptor.New(plugin)
+			host.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: mock.URL, ApiKey: "fake-vendor-key"}})
+			for _, status := range []string{"IN_PROGRESS", "SUCCESS"} {
+				resp, err := host.FetchTask(mock.URL, "fake-vendor-key", task, "")
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				updated, err := host.ParseTaskResult(task, resp, body)
+				require.NoError(t, err)
+				require.Equal(t, status, updated.Status)
+				if status == "IN_PROGRESS" {
+					require.Empty(t, updated.UsageFacts)
+					continue
+				}
+				require.EqualValues(t, 40.8, updated.UsageFacts["credits"])
+				settled, _, err := service.EvaluateTaskCompletionUsage(snap, updated.UsageFacts)
+				require.NoError(t, err)
+				assert.Equal(t, 2040000, settled.ActualQuotaAfterGroup)
+				assert.EqualValues(t, 41.3, snap.UsageFacts["credits"])
+				task.Status, task.Data = model.TaskStatusSuccess, body
+			}
+			download, err := host.BuildContentRequest(t.Context(), task, "video", channel.TaskArtifactClientRequest{Method: http.MethodGet})
+			require.NoError(t, err)
+			assert.True(t, download.Credentialless)
+			assert.Equal(t, mock.URL+"/result.mp4", download.URL)
+			resp, err = mock.Client().Get(download.URL)
+			require.NoError(t, err)
+			delivered, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, video, string(delivered))
+			assert.EqualValues(t, 1, submits.Load())
+		})
+	}
 }
 
 // These fixtures model the authenticated task response, not a new paid generation.
