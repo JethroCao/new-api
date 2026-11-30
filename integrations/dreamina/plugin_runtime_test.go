@@ -2,6 +2,7 @@ package dreamina_test
 
 import (
 	"encoding/base64"
+	"fmt"
 	"maps"
 	"net/http"
 	"os"
@@ -22,6 +23,57 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOfficialSixfoldPricingWithStockRuntime(t *testing.T) {
+	dir := t.TempDir()
+	config, artifact := filepath.Join(dir, "reservations.json"), filepath.Join(dir, "plugin.js")
+	require.NoError(t, os.WriteFile(config, []byte(`{"models":["seedance_2.5","seedance_2.5_flash","seedance_2.0_mini","wan_3.0","seedream_4.0","seedream_4.5","seedream_5.0_lite","seedream_5.0_pro","seedream_5.5"],"officialFormula":true}`), 0600))
+	output, err := exec.Command("node", "build-credit-plugin.mjs", config, artifact).CombinedOutput()
+	require.NoError(t, err, string(output))
+	source, err := os.ReadFile(artifact)
+	require.NoError(t, err)
+	plugin, err := runtime.CompilePlugin(string(source), runtime.Options{})
+	require.NoError(t, err)
+	assert.Equal(t, "1.7.0", plugin.Meta.Version)
+	output, err = exec.Command("node", "--input-type=module", "-e", `import {buildOfficialPricing} from './official-pricing.mjs';process.stdout.write(JSON.stringify(buildOfficialPricing()))`).CombinedOutput()
+	require.NoError(t, err, string(output))
+	var plan struct{ Expressions map[string]string }
+	require.NoError(t, common.Unmarshal(output, &plan))
+	for name, expression := range plan.Expressions {
+		schema, _ := plugin.Meta.UsageForModel(name)
+		// Other models have the same default video schema in this test bundle.
+		require.NoError(t, billing_setting.SmokeTestTaskExpr(expression, schema), name)
+	}
+	for _, tc := range []struct {
+		model                                  string
+		tokens, seconds, images, large, inputs float64
+		video                                  bool
+		want                                   float64
+	}{
+		{"seedance_2.5", 108000, 0, 0, 0, 0, false, 4.536},
+		{"seedance_2.5", 194400, 0, 0, 0, 0, true, 4.89888},
+		{"seedance_2.5_flash", 108000, 0, 0, 0, 0, false, 2.9808},
+		{"seedance_2.5_flash", 194400, 0, 0, 0, 0, true, 3.26592},
+		{"seedance_2.0_mini", 108000, 0, 0, 0, 0, false, 1.4904},
+		{"wan_3.0", 0, 8, 0, 0, 0, true, 2.88},
+		{"seedream_4.0", 0, 0, 1, 1, 6, false, 0.12},
+		{"seedream_4.5", 0, 0, 1, 1, 6, false, 0.15},
+		{"seedream_5.0_lite", 0, 0, 1, 1, 6, false, 0.132},
+		{"seedream_5.0_pro", 0, 0, 1, 0, 2, false, 0.204},
+		{"seedream_5.0_pro", 0, 0, 1, 1, 2, false, 0.384},
+		{"seedream_5.5", 0, 0, 2, 1, 3, false, 0.306},
+	} {
+		t.Run(tc.model+"/"+fmt.Sprint(tc.want), func(t *testing.T) {
+			facts := map[string]any{"video_tokens": tc.tokens, "video_seconds": tc.seconds, "image_count": tc.images, "large_image_count": tc.large, "input_images": tc.inputs, "reference_video": tc.video, "resolution": "720p", "credits": 0}
+			cost, _, err := billingexpr.RunExprWithRequest(plan.Expressions[tc.model], billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: facts})
+			require.NoError(t, err)
+			assert.InDelta(t, tc.want, cost, 1e-10)
+			result, err := billingexpr.ComputeTieredQuotaWithRequest(&billingexpr.BillingSnapshot{ExprString: plan.Expressions[tc.model], ExprHash: billingexpr.ExprHashString(plan.Expressions[tc.model]), GroupRatio: 1, QuotaPerUnit: 500000, ExprVersion: 1, TaskUsageBilling: true}, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: facts})
+			require.NoError(t, err)
+			assert.InDelta(t, tc.want*500000, result.ActualQuotaAfterGroup, 1)
+		})
+	}
+}
 
 func TestCreditPluginStockHostLifecycle(t *testing.T) {
 	dir := t.TempDir()

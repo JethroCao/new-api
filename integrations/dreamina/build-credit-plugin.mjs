@@ -7,7 +7,8 @@ import {VIDEO_MODELS,PROMOTION_UNSUPPORTED} from './plugin.js';
 // Keep sale/procurement prices in the host, outside the generated plugin.
 export async function buildCreditPlugin(config) {
  const models=config?.models, promotion=config?.promotionReservationCreditsPerVideo;
- if(!config || Object.keys(config).some(k=>!['models','promotionReservationCreditsPerVideo'].includes(k)) ||
+ if(!config || Object.keys(config).some(k=>!['models','promotionReservationCreditsPerVideo','officialFormula'].includes(k)) ||
+    (config.officialFormula!==undefined && typeof config.officialFormula!=='boolean') ||
     !Array.isArray(models) || !models.length || new Set(models).size!==models.length ||
     models.some(model=>!Object.hasOwn(VIDEO_MODELS,model) && !Object.hasOwn(IMAGE_MODELS,model)))throw Error('Configure models with unique canonical model names; legacy reservationCreditsPerVideo must be replaced');
  // Accept an obsolete null setting, but never allow it to re-enable creation.
@@ -19,7 +20,14 @@ export async function buildCreditPlugin(config) {
   source=source.replace(declaration,'function seconds_'+name+'(');
  }
  const images=await readFile(new URL('./image-models.js',import.meta.url),'utf8');
- return source+'\n'+images+'\n// Generated credit variant; rebuild with build-credit-plugin.mjs.\nconst CREDIT_MODELS='+JSON.stringify(models)+';\n'+await readFile(new URL('./credit-hooks.js',import.meta.url),'utf8');
+ let built=source+'\n'+images+'\n// Generated credit variant; rebuild with build-credit-plugin.mjs.\nconst CREDIT_MODELS='+JSON.stringify(models)+';\n'+await readFile(new URL('./credit-hooks.js',import.meta.url),'utf8');
+ if(config.officialFormula) {
+  for(const name of ['extractUsage','buildSubmitRequest','parseSubmitResponse','parseTaskResult','extractUsageOnComplete']) {
+   built=built.replace('export function '+name+'(','function legacy_'+name+'(');
+  }
+  built+='\n'+await readFile(new URL('./official-usage.js',import.meta.url),'utf8')+'\n'+await readFile(new URL('./official-hooks.js',import.meta.url),'utf8');
+ }
+ return built;
 }
 if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
  const [configPath,outputPath]=process.argv.slice(2);

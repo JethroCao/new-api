@@ -15,6 +15,8 @@ import { atomicJSON } from './state-file.mjs';
 import { CanvasPool } from './canvas-pool.mjs';
 import { DatabaseStore, storageError } from './database-store.mjs';
 import {MEDIA_RETENTION_SECONDS,mediaDeadlines,cleanupMedia as removeExpiredMedia} from './retention.mjs';
+import {OFFICIAL_POLICY,officialRequest,officialReferenceLimit,officialUsage} from './official-usage.js';
+import {probeBillingMedia} from './media-billing.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ID = /^[A-Za-z0-9_-]{1,160}$/;
@@ -594,9 +596,12 @@ export class Bridge {
       if (typeof key !== 'string' || !/^[\x21-\x7e]{1,200}$/.test(key)) fail('invalid Idempotency-Key');
       if (Object.hasOwn(IMAGE_MODELS,request.model) && billing?.version !== 2) fail('image generation requires a credit reservation');
       if (billing !== undefined) {
-        if (!billing || Array.isArray(billing) || Object.keys(billing).some(k=>!['version','request_id','reserved_credits'].includes(k)) ||
+        if (!billing || Array.isArray(billing) || Object.keys(billing).some(k=>!['version','request_id','reserved_credits','pricing_policy'].includes(k)) ||
+            (billing.pricing_policy!==undefined && billing.pricing_policy!==OFFICIAL_POLICY) ||
             ![1,2].includes(billing.version) || (billing.version===2 && request.mode==='promote') || billing.request_id!==key || !integer(billing.reserved_credits,1,1000000000) || !namedModel(request.model)) fail('invalid gateway billing reservation');
-        billing={version:billing.version,request_id:key,reserved_credits:billing.reserved_credits};
+        billing={version:billing.version,request_id:key,reserved_credits:billing.reserved_credits,
+          ...(billing.pricing_policy?{pricing_policy:billing.pricing_policy}:{})};
+        if(billing.pricing_policy) officialRequest(request);
       }
       const keyHash = hash(key), digest = hash(JSON.stringify(billing ? {request,billing} : request));
       const pending = this.pendingAdmissions.get(keyHash);
@@ -671,6 +676,10 @@ export class Bridge {
             job.inputs[index] = {resourceId,filename,type:ref.type,sha256:hash(media.bytes),uploaded:false};
             const file = await open(join(this.config.dataDir,filename),'wx',0o600);
             try { await file.writeFile(media.bytes); await file.sync(); } finally { await file.close(); }
+            if(job.billing?.pricing_policy===OFFICIAL_POLICY && ref.type==='video') {
+              try {job.inputs[index].videoSeconds=(await this.probeBillingMedia(join(this.config.dataDir,filename),'video')).duration;}
+              catch {fail('Reference video duration could not be verified');}
+            }
           }
         };
         const workers = Array.from({length:Math.min(3,request.references.length)},prepareReferences);
@@ -687,6 +696,10 @@ export class Bridge {
       }
       // Signed URLs and base64 never enter durable snapshots.
       if (request.references) request.references = job.inputs.map(input => ({type:input.type}));
+      if(job.billing?.pricing_policy===OFFICIAL_POLICY) {
+        job.officialInputSeconds=job.inputs.filter(input=>input.type==='video').reduce((sum,input)=>sum+input.videoSeconds,0);
+        if(!Number.isFinite(job.officialInputSeconds)||job.officialInputSeconds>officialReferenceLimit(request.model)) fail('Reference video duration exceeds the model limit');
+      }
       const commit = this.admissions.then(async () => {
         if (this.closed) fail('bridge closed',503);
         this.store?.assertHealthy();
@@ -806,6 +819,7 @@ export class Bridge {
       billing = {...billing, quoted_credits: credits, quote_status: status};
       if (accepted) Object.assign(billing, {basis: 'accepted_quote', credits});
     }
+    if(billing?.pricing_policy===OFFICIAL_POLICY && j.officialUsage) billing={...billing,official_usage:j.officialUsage};
     return { id: j.id, object: j.request.kind === 'video' ? 'video' : 'image', model: j.request.model,
       status: j.status, created_at: j.created_at, completed_at: j.completed_at,
       ...(hasCreditBilling(j) || j.terminalOperationState !== undefined ? {terminal_proof: isTerminalOperation(j.terminalOperationState)} : {}),
@@ -1682,6 +1696,20 @@ export class Bridge {
       // Public artifact keys are dense and preserve upstream output order,
       // even if a later resource was verified before a retried earlier one.
       job.files.sort((a,b) => job.downloadResources.indexOf(a.resourceId) - job.downloadResources.indexOf(b.resourceId));
+      if(job.billing?.pricing_policy===OFFICIAL_POLICY && !job.officialUsage) {
+        try {
+          const outputs=[];
+          for(const file of job.files) outputs.push(await this.probeBillingMedia(join(this.config.dataDir,file.filename),job.request.kind));
+          job.officialUsage=officialUsage(officialRequest(job.request),job.officialInputSeconds,outputs);
+        } catch {
+          // The paid operation already exists. Retain its verified files and
+          // keep polling; metadata failure must not resubmit or imply refund.
+          job.attention='billing_metadata_unavailable';
+          job.diagnostics.next_download_at_ms=Date.now()+60000;
+          await this.save(job);
+          return;
+        }
+      }
       if (job.outputStorage) job.outputStorage.status = 'uploading';
       else { job.status = 'completed'; job.completed_at = Math.floor(Date.now() / 1000); }
       delete job.attention;
@@ -1777,6 +1805,8 @@ export class Bridge {
     job.diagnostics.next_poll_at_ms=0;
     job.error = {code, message, ...(upstream.code !== undefined ? {upstream_code: upstream.code} : {})};
   }
+
+  probeBillingMedia(path,kind) { return probeBillingMedia(path,kind); }
 
   async download(job, resourceId, index) {
     const filename = job.id + '-' + index + '.bin';

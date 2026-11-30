@@ -7,12 +7,58 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
+import {OFFICIAL_POLICY,OFFICIAL_MODELS,officialRequest,officialUsage} from './official-usage.js';
 globalThis.utils={base64URLDecode:value=>Buffer.from(value,'base64url').toString('utf8')};
 const config={models:Object.keys(VIDEO_MODELS)};
 const load=async c=>import('data:text/javascript;base64,'+Buffer.from(await buildCreditPlugin(c)).toString('base64'));
 const ctx={publicTaskId:'task_test',model:'seedance_2.5',upstreamModel:'seedance_2.5',operation:'create',apiKey:'bridge-secret',baseUrl:'http://bridge',requestBody:{model:'seedance_2.5',prompt:'waves',seconds:5,n:2,resolution:'480p'}};
 const ack={id:'job-123',object:'video',billing_mode:'credits',status:'queued',model:'seedance_2.5',seconds:5,n:2,mode:'t2v',ratio:'16:9',resolution:'480p',video_count:0,billing:{version:2,request_id:'task_test',reserved_credits:120}};
 const done={...ack,terminal_proof:true,delivery_verified:true,status:'completed',video_count:2,billing:{...ack.billing,credits:73,basis:'accepted_quote'}};
+
+test('official formula uses measured media, minimum tokens, delivered outputs and reference image charges',async()=>{
+ const video=(model,resolution,seconds=5,references=[])=>officialRequest({kind:'video',model,resolution,seconds,n:1,ratio:'16:9',references});
+ const out={width:1280,height:720,fps:24,duration:5};
+ const plain=video('seedance_2.5','720p');
+ assert.equal(officialUsage(plain,0,[out]).video_tokens,108000);
+ const reference=video('seedance_2.5','720p',5,[{type:'video'}]);
+ assert.equal(officialUsage(reference,2,[out]).video_tokens,194400);
+ assert.equal(officialUsage(reference,4,[out]).video_tokens,194400);
+ assert.equal(officialUsage(reference,5,[out]).video_tokens,216000);
+ assert.equal(officialUsage(reference,30,[out]).video_tokens,756000);
+ assert.ok(Math.abs(officialUsage(reference).video_tokens-760320)<1e-8);
+ const high={width:1920,height:1080,fps:24,duration:5};
+ assert.equal(officialUsage(video('seedance_2.0_vip','1080p',5,[{type:'video'}]),2,[high]).video_tokens,437400);
+ assert.equal(officialUsage(video('wan_3.0','720P',5,[{type:'video'}]),3,[out]).video_seconds,8);
+ assert.equal(officialUsage(video('happyhorse_1.1','720P'),0,[out]).video_seconds,5);
+ assert.throws(()=>officialUsage(reference,Infinity,[out]));
+ assert.throws(()=>officialUsage(reference,30.21,[out]));
+ assert.throws(()=>officialUsage(plain,0,[{...out,duration:1e30}]));
+ const image=officialRequest({kind:'image',model:'seedream_5.0_pro',resolution:'2K',ratio:'1:1',n:4,references:Array(3).fill({type:'image'})});
+ const imageFacts=officialUsage(image,0,[{width:1536,height:1536},{width:2048,height:2048}]);
+ assert.equal(imageFacts.image_count,2);assert.equal(imageFacts.large_image_count,1);assert.equal(imageFacts.input_images,2);
+ const p=await load({models:[...OFFICIAL_MODELS,'seedream_4.1'],officialFormula:true});
+ const c={...ctx,requestBody:{...ctx.requestBody,n:1,resolution:'720p'}};
+ const hold=p.extractUsage(c);assert.equal(hold.video_tokens,108000);assert.equal(hold.credits,100);
+ const submission=p.buildSubmitRequest(c);
+ assert.equal(JSON.parse(submission.headers['X-Dreamina-Billing']).pricing_policy,OFFICIAL_POLICY);
+ const receipt={...ack,n:1,resolution:'720p',billing:{...ack.billing,reserved_credits:100,pricing_policy:OFFICIAL_POLICY}};
+ const accepted=p.parseSubmitResponse(c,{body:receipt});
+ const poll={taskId:receipt.id,publicTaskId:c.publicTaskId,state:accepted.state};
+ const body={...receipt,status:'completed',terminal_proof:true,delivery_verified:true,video_count:1,
+  billing:{...receipt.billing,credits:100,basis:'accepted_quote',official_usage:officialUsage(plain,0,[out])}};
+ const result=p.parseTaskResult(poll,body,{status:200});
+ assert.equal(result.status,'SUCCESS');
+ assert.equal(p.extractUsageOnComplete(poll,result,body).video_tokens,108000);
+ const failed={...body,status:'failed',video_count:0,error:{message:'20117: Input audio copyright verification failed.'}};
+ const failure=p.parseTaskResult(poll,failed,{status:200});assert.equal(failure.status,'FAILURE');assert.deepEqual(p.extractUsageOnComplete(poll,failure,failed),{});
+ assert.equal(p.parseTaskResult(poll,{...body,billing:{...body.billing,official_usage:{...body.billing.official_usage,video_tokens:-1}}},{status:200}).status,'UNKNOWN');
+ assert.throws(()=>p.extractUsage({...c,model:'seedream_4.1',upstreamModel:'seedream_4.1',requestBody:{prompt:'test'}}),/unavailable/);
+ // The upgraded plugin must settle historical credit/seconds tasks unchanged.
+ const legacy=await load(config),oldState=legacy.parseSubmitResponse(ctx,{body:ack}).state;
+ const oldCtx={taskId:ack.id,publicTaskId:ctx.publicTaskId,state:oldState};
+ const oldResult=p.parseTaskResult(oldCtx,done,{status:200});assert.equal(oldResult.status,'SUCCESS');
+ assert.deepEqual(p.extractUsageOnComplete(oldCtx,oldResult,done),{credits:73,resolution:'480p'});
+});
 
 test('Flash estimates surveyed credits without trusting reference duration hints', async () => {
  const p=await load({models:['seedance_2.5_flash']});
@@ -74,8 +120,8 @@ test('Flash settles accepted credits for delivered results, with refunds and upw
  }
 });
 
-test('Flash traverses local HTTP admission, CLI quotation, partial delivery and download',async t=>{
- const model='seedance_2.5_flash',p=await load({models:[model]});
+for(const official of [false,true]) test('Flash traverses local HTTP admission, CLI quotation, partial delivery and download, official='+official,async t=>{
+ const model='seedance_2.5_flash',p=await load({models:[model],officialFormula:official});
  const dir=await mkdtemp(join(tmpdir(),'flash-billing-'));
  t.after(()=>rm(dir,{recursive:true,force:true}));
  const token='flash-local-test-token-not-a-real-key';
@@ -125,7 +171,8 @@ test('Flash traverses local HTTP admission, CLI quotation, partial delivery and 
  cfg.publicUrl='http://127.0.0.1:'+server.address().port;
  const c={...ctx,model,upstreamModel:model,baseUrl:cfg.publicUrl,apiKey:token,
   requestBody:{model,prompt:'waves',seconds:5,n:2,resolution:'720p'}};
- assert.deepEqual(p.extractUsage(c),{credits:190,resolution:'720p'});
+ assert.equal(p.extractUsage(c).credits,190);
+ if(official) assert.equal(p.extractUsage(c).video_tokens,216000);
  const submit=p.buildSubmitRequest(c);
  const response=await fetch(submit.url,{method:submit.method,headers:submit.headers,body:JSON.stringify(submit.body)});
  assert.equal(response.status,202);
@@ -134,13 +181,29 @@ test('Flash traverses local HTTP admission, CLI quotation, partial delivery and 
  // The gateway has durably recorded this task; observation releases dispatch.
  await bridge.observe(admitted.taskId);await bridge.tick();
  assert.equal(runs,1);assert.equal(bridge.get(admitted.taskId).billing.credits,190);
+ let probeUnavailable=official;
+ bridge.probeBillingMedia=async()=>{
+  if(probeUnavailable)throw Error('temporary metadata failure');
+  return {width:1280,height:720,fps:24,duration:5};
+ };
  finished=true;await bridge.tick();await bridge.tick();
+ if(official) {
+  assert.equal(bridge.get(admitted.taskId).status,'in_progress');
+  assert.equal(bridge.get(admitted.taskId).attention,'billing_metadata_unavailable');
+  assert.equal(runs,1);
+  probeUnavailable=false;
+  bridge.jobs.get(admitted.taskId).diagnostics.next_download_at_ms=0;
+  bridge.nextDownload.delete(admitted.taskId);
+  await bridge.tick();
+ }
  const query=p.buildQueryRequest(poll),reply=await fetch(query.url,{headers:query.headers});
  assert.equal(reply.status,200);
  const body=await reply.json();
  const parsed=p.parseTaskResult(poll,body,{status:reply.status,headers:Object.fromEntries(reply.headers)});
  assert.equal(parsed.status,'SUCCESS');
- assert.deepEqual(p.extractUsageOnComplete(poll,parsed,body),{credits:95,resolution:'720p'});
+ const finalUsage=p.extractUsageOnComplete(poll,parsed,body);
+ assert.equal(finalUsage.credits,95);assert.equal(finalUsage.resolution,'720p');
+ if(official) assert.equal(finalUsage.video_tokens,108000);
  assert.equal(p.listArtifacts({status:parsed.status,data:body}).length,1);
  const content=p.buildContentRequest({...c,upstreamTaskId:admitted.taskId,data:body,artifactKey:'video',clientRequest:{method:'GET'}});
  const download=await fetch(content.url,{headers:content.headers});
