@@ -686,7 +686,9 @@ export function useCommonLogsColumns(
           if (!isDisplayableLogType(log.type)) return null
 
           const modelInfo = formatModelName(log)
-          const requestPlugins = parseLogOther(log.other)?.request_plugins
+          const other = parseLogOther(log.other)
+          const requestPlugins = other?.request_plugins
+          const taskId = other?.task_id
 
           return (
             <div className='flex w-fit flex-col gap-0.5'>
@@ -695,6 +697,16 @@ export function useCommonLogsColumns(
                 actualModel={modelInfo.actualModel}
                 responseModel={modelInfo.responseModel}
               />
+              {taskId ? (
+                <StatusBadge
+                  label={taskId}
+                  copyText={taskId}
+                  variant='neutral'
+                  size='sm'
+                  showDot={false}
+                  className='text-muted-foreground max-w-[200px] truncate px-0 font-mono !text-[11px]'
+                />
+              ) : null}
               {requestPlugins?.length ? (
                 <RequestPluginLogMarker items={requestPlugins} />
               ) : null}
