@@ -14,6 +14,7 @@ import (
 )
 
 var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+var expectedNativeTaskPluginKeys = []string{"doubao-voice"}
 
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
@@ -58,6 +59,10 @@ func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing
 		{"GET", "/api/v3/contents/generations/tasks/:task_id", "doubao", jsplugin.RouteTypeQuery, "", "taskStatus", false, false},
 		{"POST", "/api/v3/images/generations", "doubao", jsplugin.RouteTypeSubmit, "", "imageCreated", false, false},
 		{"GET", "/doubao/api/v3/contents/generations/tasks/:task_id", "doubao", jsplugin.RouteTypeQuery, "", "taskStatus", true, false},
+		{"POST", "/api/v3/auc/bigmodel/submit", "doubao-voice", jsplugin.RouteTypeSubmit, "", "taskCreated", false, false},
+		{"POST", "/api/v3/auc/bigmodel/query", "doubao-voice", jsplugin.RouteTypeDynamic, "", "taskStatus", false, false},
+		{"POST", "/doubao-voice/api/v3/auc/bigmodel/submit", "doubao-voice", jsplugin.RouteTypeSubmit, "", "taskCreated", true, false},
+		{"POST", "/doubao-voice/api/v3/auc/bigmodel/query", "doubao-voice", jsplugin.RouteTypeDynamic, "", "taskStatus", true, false},
 		{"POST", "/api/v1/services/aigc/video-generation/video-synthesis", "alibaba", jsplugin.RouteTypeSubmit, "", "taskCreated", false, false},
 		{"POST", "/alibaba/api/v1/services/aigc/video-generation/video-synthesis", "alibaba", jsplugin.RouteTypeSubmit, "", "taskCreated", true, false},
 		{"POST", "/ali/api/v1/services/aigc/video-generation/video-synthesis", "alibaba", jsplugin.RouteTypeSubmit, "", "taskCreated", false, true},
@@ -163,9 +168,23 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 	}
 	// Every other directory holds a request processing plugin, which has no
 	// task part.
-	allKeys := slices.Concat(expectedKeys, slices.Collect(maps.Keys(requestPluginHooks)))
+	allKeys := slices.Concat(expectedKeys, expectedNativeTaskPluginKeys, slices.Collect(maps.Keys(requestPluginHooks)))
 	slices.Sort(allKeys)
 	assert.Equal(t, allKeys, actualKeys)
+
+	for _, key := range expectedNativeTaskPluginKeys {
+		t.Run(key, func(t *testing.T) {
+			source, sourceErr := Source(key)
+			require.NoError(t, sourceErr)
+			registry := jsplugin.NewRegistry()
+			plugin, registerErr := registry.RegisterFactory(source, jsplugin.Options{Key: key})
+			require.NoError(t, registerErr)
+			require.NotEmpty(t, plugin.Meta.Models)
+			assert.Empty(t, plugin.Meta.Protocols)
+			assert.NotEmpty(t, plugin.Meta.Routes)
+			assert.True(t, plugin.Engine.HasExport("buildSubmitRequest"))
+		})
+	}
 
 	for _, key := range expectedKeys {
 		t.Run(key, func(t *testing.T) {

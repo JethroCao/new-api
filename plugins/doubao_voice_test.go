@@ -1,0 +1,93 @@
+package plugins_test
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	builtinplugins "github.com/QuantumNous/new-api/plugins"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDoubaoVoiceNativeRoutes(t *testing.T) {
+	source, err := builtinplugins.Source("doubao-voice")
+	require.NoError(t, err)
+	registry := jsplugin.NewRegistry()
+	plugin, err := registry.RegisterFactory(source, jsplugin.Options{Key: "doubao-voice"})
+	require.NoError(t, err)
+
+	submitRoute, found := registry.Generation().LookupDeclaredRoute(http.MethodPost, "/api/v3/auc/bigmodel/submit")
+	require.True(t, found)
+	queryRoute, found := registry.Generation().LookupDeclaredRoute(http.MethodPost, "/api/v3/auc/bigmodel/query")
+	require.True(t, found)
+
+	body := map[string]any{
+		"model":   "volc.seedasr.auc",
+		"audio":   map[string]any{"url": "https://cdn.example/audio.mp3", "format": "mp3"},
+		"request": map[string]any{"model_name": "bigmodel", "enable_itn": true},
+	}
+	value, err := plugin.Engine.CallPath(t.Context(), "native", []string{submitRoute.Route.Decode}, map[string]any{
+		"path": "/api/v3/auc/bigmodel/submit",
+		"body": map[string]any{"kind": "json", "value": body},
+	})
+	require.NoError(t, err)
+	intent := decodePluginValue(t, value)
+	assert.Equal(t, map[string]any{"kind": "submit", "model": "volc.seedasr.auc", "action": "transcribe", "requestBody": body}, intent)
+
+	request := map[string]any{
+		"requestBody":   body,
+		"model":         "volc.seedasr.auc",
+		"upstreamModel": "volc.seedasr.auc",
+		"baseUrl":       "https://openspeech.bytedance.com",
+		"apiKey":        "voice-key",
+		"publicTaskId":  "task-public",
+		"upstream":      map[string]any{"kind": "vendor"},
+	}
+	sentValue, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", request)
+	require.NoError(t, err)
+	sent := decodePluginValue(t, sentValue)
+	assert.Equal(t, "https://openspeech.bytedance.com/api/v3/auc/bigmodel/submit", sent["url"])
+	assert.Equal(t, "voice-key", sent["headers"].(map[string]any)["X-Api-Key"])
+	assert.Equal(t, "volc.seedasr.auc", sent["headers"].(map[string]any)["X-Api-Resource-Id"])
+	assert.NotContains(t, sent["body"], "model")
+
+	parsedValue, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", map[string]any{"publicTaskId": "task-public"}, map[string]any{
+		"statusCode": 200,
+		"headers":    map[string]any{"X-Api-Request-Id": "task-upstream"},
+		"body":       map[string]any{"X-Api-Message": "OK"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "task-upstream", decodePluginValue(t, parsedValue)["taskId"])
+
+	queryValue, err := plugin.Engine.CallPath(t.Context(), "native", []string{queryRoute.Route.Decode}, map[string]any{
+		"path":           "/api/v3/auc/bigmodel/query",
+		"requestHeaders": map[string]any{"X-Api-Request-Id": "task-upstream"},
+		"body":           map[string]any{"kind": "json", "value": map[string]any{}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "query", decodePluginValue(t, queryValue)["kind"])
+
+	queryRequestValue, err := plugin.Engine.Call(t.Context(), "buildQueryRequest", map[string]any{
+		"taskId":  "task-upstream",
+		"baseUrl": "https://openspeech.bytedance.com",
+		"apiKey":  "voice-key",
+	})
+	require.NoError(t, err)
+	queryRequest := decodePluginValue(t, queryRequestValue)
+	assert.Equal(t, "https://openspeech.bytedance.com/api/v3/auc/bigmodel/query", queryRequest["url"])
+	queryHeaders := queryRequest["headers"].(map[string]any)
+	assert.Equal(t, "task-upstream", queryHeaders["X-Api-Request-Id"])
+	assert.Equal(t, "volc.seedasr.auc", queryHeaders["X-Api-Resource-Id"])
+
+	resultValue, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, map[string]any{
+		"result": map[string]any{"text": "识别结果"},
+	}, map[string]any{"status": 200, "headers": map[string]any{"X-Api-Message": "OK"}})
+	require.NoError(t, err)
+	assert.Equal(t, "SUCCESS", decodePluginValue(t, resultValue)["status"])
+
+	encoded, err := common.Marshal(intent["requestBody"])
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), "audio.mp3")
+}
