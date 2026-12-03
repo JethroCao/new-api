@@ -14,7 +14,7 @@ import (
 )
 
 var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
-var expectedNativeTaskPluginKeys = []string{"doubao-voice"}
+var expectedNativeTaskPluginKeys = []string{"doubao-voice", "seed-audio"}
 
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
@@ -55,6 +55,8 @@ func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing
 		{"POST", "/suno/submit/:action", "sunoapi", jsplugin.RouteTypeSubmit, "", "renderSubmit", false, true},
 		{"POST", "/suno/fetch", "sunoapi", jsplugin.RouteTypeDynamic, "", "renderTasks", false, true},
 		{"GET", "/suno/fetch/:task_id", "sunoapi", jsplugin.RouteTypeQuery, "", "renderTask", false, true},
+		{"POST", "/api/v3/contents/generations", "seed-audio", jsplugin.RouteTypeSubmit, "", "audioCreated", false, false},
+		{"POST", "/seed-audio/api/v3/contents/generations", "seed-audio", jsplugin.RouteTypeSubmit, "", "audioCreated", true, false},
 		{"POST", "/api/v3/contents/generations/tasks", "doubao", jsplugin.RouteTypeSubmit, "", "taskCreated", false, false},
 		{"GET", "/api/v3/contents/generations/tasks/:task_id", "doubao", jsplugin.RouteTypeQuery, "", "taskStatus", false, false},
 		{"POST", "/api/v3/images/generations", "doubao", jsplugin.RouteTypeSubmit, "", "imageCreated", false, false},
@@ -136,21 +138,24 @@ func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing
 
 	channelTypes := []struct {
 		value int
-		key   string
+		keys  []string
 	}{
-		{1, "sora"},
-		{36, "sunoapi"},
-		{45, "doubao"},
-		{50, "kling"},
-		{51, "jimeng"},
-		{54, "doubao"},
-		{55, "sora"},
-		{48, "xai"},
+		{1, []string{"sora"}},
+		{36, []string{"sunoapi"}},
+		{45, []string{"doubao", "seed-audio"}},
+		{50, []string{"kling"}},
+		{51, []string{"jimeng"}},
+		{54, []string{"doubao"}},
+		{55, []string{"sora"}},
+		{48, []string{"xai"}},
 	}
 	for _, channelType := range channelTypes {
 		plugins := generation.PluginsByChannelType(channelType.value)
-		require.Len(t, plugins, 1, channelType.value)
-		require.Equal(t, channelType.key, plugins[0].Meta.Key)
+		keys := make([]string, 0, len(plugins))
+		for _, plugin := range plugins {
+			keys = append(keys, plugin.Meta.Key)
+		}
+		assert.ElementsMatch(t, channelType.keys, keys, channelType.value)
 	}
 }
 
