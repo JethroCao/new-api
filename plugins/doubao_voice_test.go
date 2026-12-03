@@ -17,6 +17,8 @@ func TestDoubaoVoiceNativeRoutes(t *testing.T) {
 	registry := jsplugin.NewRegistry()
 	plugin, err := registry.RegisterFactory(source, jsplugin.Options{Key: "doubao-voice"})
 	require.NoError(t, err)
+	assert.Contains(t, plugin.Meta.UsageSchema, "seconds")
+	assert.Equal(t, "second", plugin.Meta.UsageSchema["seconds"].Unit)
 
 	submitRoute, found := registry.Generation().LookupDeclaredRoute(http.MethodPost, "/api/v3/auc/bigmodel/submit")
 	require.True(t, found)
@@ -82,10 +84,17 @@ func TestDoubaoVoiceNativeRoutes(t *testing.T) {
 	assert.Equal(t, "volc.seedasr.auc", queryHeaders["X-Api-Resource-Id"])
 
 	resultValue, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, map[string]any{
-		"result": map[string]any{"text": "识别结果"},
+		"audio_info": map[string]any{"duration": 3723},
+		"result":     map[string]any{"text": "识别结果"},
 	}, map[string]any{"status": 200, "headers": map[string]any{"X-Api-Message": "OK"}})
 	require.NoError(t, err)
 	assert.Equal(t, "SUCCESS", decodePluginValue(t, resultValue)["status"])
+
+	usageValue, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{}, map[string]any{}, map[string]any{
+		"audio_info": map[string]any{"duration": 3723},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"seconds": 3.723}, decodePluginValue(t, usageValue))
 
 	encoded, err := common.Marshal(intent["requestBody"])
 	require.NoError(t, err)

@@ -92,6 +92,16 @@ export const meta = {
   models: [MODEL],
   fetchMode: "per_task",
   upstreams: ["vendor", "new_api"],
+  usageSchema: {
+    seconds: {
+      type: "number",
+      unit: "second",
+      description: {
+        en: "Audio transcription unit price",
+        zh: "音频识别单价",
+      },
+    },
+  },
   routes: [
     { method: "POST", path: SUBMIT_PATH, type: "submit", decode: "submitTask", render: "taskCreated" },
     { method: "POST", path: QUERY_PATH, type: "dynamic", decode: "queryTask", render: "taskStatus" },
@@ -173,6 +183,13 @@ export function parseTaskResult(ctx, body, response) {
     return { status: "FAILURE", progress: "100%", reason: message };
   }
   return { status: "IN_PROGRESS", progress: "50%" };
+}
+
+export function extractUsageOnComplete(task, taskResult, body) {
+  const audioInfo = plainObject(body && body.audio_info);
+  const durationMs = Number(audioInfo && audioInfo.duration);
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return {};
+  return { seconds: durationMs / 1000 };
 }
 
 export function extractUsage() {
