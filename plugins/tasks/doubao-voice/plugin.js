@@ -193,5 +193,9 @@ export function extractUsageOnComplete(task, taskResult, body) {
 }
 
 export function extractUsage() {
-  return {};
+  // The vendor accepts recordings longer than the host's canonical task
+  // duration ceiling, but the task usage contract currently bounds `second`
+  // facts at 3600. Reserve that supported ceiling first; completion usage
+  // settles to audio_info.duration and refunds the unused amount.
+  return { seconds: 3600 };
 }

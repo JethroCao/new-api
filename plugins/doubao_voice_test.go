@@ -19,6 +19,9 @@ func TestDoubaoVoiceNativeRoutes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, plugin.Meta.UsageSchema, "seconds")
 	assert.Equal(t, "second", plugin.Meta.UsageSchema["seconds"].Unit)
+	usageEstimate, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"seconds": float64(3600)}, decodePluginValue(t, usageEstimate))
 
 	submitRoute, found := registry.Generation().LookupDeclaredRoute(http.MethodPost, "/api/v3/auc/bigmodel/submit")
 	require.True(t, found)
