@@ -35,11 +35,7 @@ function requestBody(ctx) {
   if (model.toLowerCase() !== MODEL) throw new Error("model must be " + MODEL);
   const audio = plainObject(body.audio);
   if (!audio) throw new Error("audio is required");
-  // The vendor accepts either a fetchable URL or inline Base64 data, never both.
-  const url = typeof audio.url === "string" ? audio.url.trim() : "";
-  const data = typeof audio.data === "string" ? audio.data.trim() : "";
-  if (!url && !data) throw new Error("audio.url or audio.data is required");
-  if (url && data) throw new Error("audio.url and audio.data cannot be combined");
+  requiredString(audio.url, "audio.url");
   requiredString(audio.format, "audio.format");
   const request = plainObject(body.request);
   if (!request) throw new Error("request is required");
