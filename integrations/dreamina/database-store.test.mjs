@@ -62,6 +62,32 @@ test('bounded multi-job reads are context isolated and do not alter terminal rec
  assert.deepEqual(await store.getMany([]),[]);await assert.rejects(store.getMany(Array(51).fill(a.id)),/batch/);
 });
 
+test('a retired profile can read only its own recorded jobs and idempotency keys',async t=>{
+ const {store:old,context,url}=await fixture(t);
+ const completed=job(context,'same-key','completed'),pending=job(context,'pending','in_progress');
+ await old.initialize([completed,pending],null);
+ await old.close();
+ const activeContext=hash(randomUUID()),active=await DatabaseStore.open({url,context:activeContext});
+ t.after(()=>active.close());
+ const current=job(activeContext,'same-key');
+ await active.initialize([current],null);
+ const archive=active.readOnlyContext(context);
+ assert.equal(await archive.initialized(),true);
+ assert.equal(await active.readOnlyContext(hash(randomUUID())).initialized(),false);
+ assert.deepEqual(await archive.get(completed.id),completed);
+ assert.deepEqual(await archive.get(pending.id),pending);
+ assert.equal(await archive.get(current.id),undefined);
+ assert.equal(await active.get(completed.id),undefined);
+ assert.equal(await archive.findKey(current.key),completed.id);
+ assert.equal(await active.findKey(current.key),current.id);
+ assert.deepEqual(await active.active(),[current]);
+ assert.equal(archive.save,undefined);
+ assert.throws(()=>active.readOnlyContext('invalid'),/storage/i);
+ await active.raw('UPDATE dreamina_bridge_jobs SET payload=? WHERE id=?',[JSON.stringify({...completed,context:activeContext}),completed.id]);
+ await assert.rejects(archive.get(completed.id),/storage/i);
+ assert.deepEqual(await active.get(current.id),current);
+});
+
 async function gatewayFixture(t) {
  const dir=await mkdtemp(join(tmpdir(),'dreamina-gateway-db-'));
  const url=process.env.DREAMINA_TEST_DATABASE_URL || 'sqlite://'+join(dir,'gateway.sqlite');

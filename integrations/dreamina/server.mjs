@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { Bridge, validateConfig, createServer } from './bridge.mjs';
 import {OSSStorage} from './oss-storage.mjs';
 import { GatewayTaskReader } from './gateway-task-reader.mjs';
@@ -25,6 +25,22 @@ try {
   // Preflight never creates a canvas, changes space, authorizes a debit, or
   // starts a login flow. The operator prepares a dedicated CLI profile.
   const probe = new Bridge(config);
+  let archive;
+  if (input.archiveConfig !== undefined) {
+    if (typeof input.archiveConfig !== 'string' || !isAbsolute(input.archiveConfig)) throw new Error('Expected an absolute archive configuration path');
+    const previous = JSON.parse(await readFile(input.archiveConfig, 'utf8'));
+    const prior = validateConfig({...previous, token:config.token, databaseUrl:config.databaseUrl});
+    if (config.storage !== 'database' || prior.storage !== 'database' ||
+        !config.gatewayChannelId || prior.gatewayChannelId !== config.gatewayChannelId ||
+        prior.space !== config.space || prior.publicUrl !== config.publicUrl ||
+        resolve(prior.dataDir) === resolve(config.dataDir)) throw new Error('Archive must belong to the same team, channel, and public endpoint, with separate storage');
+    // A historical account may have left the team. Its deliveries need only
+    // the saved job and OSS access. Never run its CLI or start its scheduler.
+    archive = new Bridge(prior, () => { throw new Error('Archived tasks cannot invoke the CLI'); });
+    const marker = JSON.parse(await readFile(join(prior.dataDir, '.database-storage.json'), 'utf8'));
+    if (marker.version !== 1 || marker.context !== archive.contextKey || archive.contextKey === probe.contextKey) throw new Error('Archived task storage identity mismatch');
+    archive.oss = prior.oss ? OSSStorage.fromEnvironment(prior.oss) : null;
+  }
   await probe.preflight();
   if (process.argv.includes('--check')) {
     if (gatewayDatabaseUrl) {
@@ -41,7 +57,11 @@ try {
     bridge.catalogs = probe.catalogs;
     bridge.catalogCheckedAt = probe.catalogCheckedAt;
     bridge.onEvent = event => console.log(JSON.stringify(event));
-    server = createServer(bridge);
+    if (archive) {
+      archive.store = bridge.store.readOnlyContext(archive.contextKey);
+      if (!await archive.store.initialized()) throw new Error('Archived task storage is unavailable');
+    }
+    server = createServer(bridge, archive);
     await new Promise((done, reject) => { server.once('error', reject); server.listen(config.port, config.host, done); });
     console.log('Dreamina bridge listening on ' + config.host + ':' + config.port);
     async function poll() {

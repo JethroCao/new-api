@@ -80,6 +80,52 @@ test('a missing indexed history record fails closed instead of generating a dupl
   await assert.rejects(restored.submit(request,'keep-key'),e=>e.status===503 && e.code==='job_storage_unavailable');
 });
 
+test('account cutover serves archived receipts and media read-only and prioritizes current jobs', async t => {
+  const {bridge: current} = await fixture(t);
+  const {bridge: archive} = await fixture(t);
+  archive.config.token = 'retired-history-token-at-least-32-characters';
+  const old = await archive.submit(request, 'archived-output');
+  await finish(archive, old, 'completed');
+  const collision = await archive.submit(request, 'overlapping-id');
+  await finish(archive, collision, 'completed');
+  const snapshot = await archive.loadJob(collision.id);
+  await current.save({...structuredClone(snapshot), context: current.contextKey, status: 'failed', files: []});
+  const archiveObserve = t.mock.method(archive, 'observe', () => {
+    throw Error('archived reads must not start work');
+  });
+  const archiveRead = t.mock.method(archive, 'loadJob');
+  const server = createServer(current, archive);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const oldURL = base + '/v1/jobs/' + old.id;
+  const currentURL = base + '/v1/jobs/' + collision.id;
+  const headers = {Authorization: 'Bearer ' + current.config.token};
+  const signed = (owner, id) => owner.mediaURL(id, 0).replace(owner.config.publicUrl, base);
+
+  assert.equal((await fetch(oldURL)).status, 401);
+  assert.equal((await fetch(oldURL + '/content/0')).status, 401);
+  assert.equal((await fetch(oldURL, {headers: {Authorization: 'Bearer ' + archive.config.token}})).status, 401);
+  assert.equal(archiveRead.mock.callCount(), 0);
+  const receipt = await fetch(oldURL, {headers});
+  assert.equal(receipt.status, 200);
+  assert.equal((await receipt.json()).status, 'completed');
+  const range = await fetch(oldURL + '/content/0', {headers: {...headers, Range: 'bytes=4-7'}});
+  assert.equal(range.status, 206);
+  assert.equal(Buffer.from(await range.arrayBuffer()).toString(), 'ftyp');
+  assert.equal((await fetch(signed(archive, old.id), {method: 'HEAD'})).status, 200);
+  assert.equal((await fetch(signed(current, old.id), {method: 'HEAD'})).status, 401);
+  assert.equal(archiveObserve.mock.callCount(), 0);
+
+  const fallbackReads = archiveRead.mock.callCount();
+  assert.equal((await (await fetch(currentURL, {headers})).json()).status, 'failed');
+  assert.equal((await fetch(currentURL + '/content/0', {headers})).status, 404);
+  assert.equal((await fetch(signed(archive, collision.id), {method: 'HEAD'})).status, 401);
+  t.mock.method(current, 'loadJob', () => { throw Object.assign(Error('storage unavailable'), {status: 503}); });
+  assert.equal((await fetch(oldURL, {headers})).status, 503);
+  assert.equal(archiveRead.mock.callCount(), fallbackReads);
+});
+
 
 test('migrates over 1000 legacy terminal files without loading full history or blocking new work',async t=>{
   const {bridge,cfg,cli,dir}=await fixture(t);

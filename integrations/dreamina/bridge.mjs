@@ -19,6 +19,7 @@ import {OFFICIAL_POLICY,officialRequest,officialReferenceLimit,officialUsage} fr
 import {probeBillingMedia} from './media-billing.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,200}$/;
 const ID = /^[A-Za-z0-9_-]{1,160}$/;
 const hash = value => createHash('sha256').update(value).digest('hex');
 const failedOperationStates = new Set(['failed','cancelled','canceled','expired']);
@@ -593,7 +594,7 @@ export class Bridge {
       this.store?.assertHealthy();
       const source = body?.mode==='promote' ? await this.loadJob(body.source_job_id) : undefined;
       const request = this.validate(body,source);
-      if (typeof key !== 'string' || !/^[\x21-\x7e]{1,200}$/.test(key)) fail('invalid Idempotency-Key');
+      if (typeof key !== 'string' || !IDEMPOTENCY_KEY.test(key)) fail('invalid Idempotency-Key');
       if (Object.hasOwn(IMAGE_MODELS,request.model) && billing?.version !== 2) fail('image generation requires a credit reservation');
       if (billing !== undefined) {
         if (!billing || Array.isArray(billing) || Object.keys(billing).some(k=>!['version','request_id','reserved_credits','pricing_policy'].includes(k)) ||
@@ -775,7 +776,7 @@ export class Bridge {
     return job;
   }
 
-  async findJobKey(key) {
+  async findJobKey(key, repairIndex = true) {
     if(this.store)return this.store.findKey(key);
     let record;
     try { record=JSON.parse(await readFile(join(this.config.dataDir,'keys',key+'.json'),'utf8')); }
@@ -785,7 +786,8 @@ export class Bridge {
       // Recover that same identity; never create a second job for this key.
       const saved=[...this.jobs.values()].find(j=>j.key===key);
       if(!saved)return undefined;
-      await this.indexJob(saved);return saved.id;
+      if (repairIndex) await this.indexJob(saved);
+      return saved.id;
     }
     if(record.context!==this.contextKey || record.key!==key || !UUID.test(record.id))fail('Task storage is unavailable. Please contact the operator.',503,'job_storage_unavailable');
     return record.id;
@@ -1843,8 +1845,8 @@ function json(res, status, body, privateReceipt = false) {
   res.end(JSON.stringify(body));
 }
 
-async function content(bridge, req, res, id, index) {
-  const job = await bridge.loadJob(id), file = job?.files[index];
+async function content(bridge, req, res, job, index) {
+  const file = job?.files[index];
   if (job?.status !== 'completed' || !file) fail('content not found', 404);
   if (job.outputStorage?.status === 'ready' && file.oss) {
     if (!bridge.oss) fail('OSS download is temporarily unavailable',503,'oss_unavailable');
@@ -1904,21 +1906,69 @@ async function content(bridge, req, res, id, index) {
   }finally{if(handle&&!streaming)await handle.close();}
 }
 
-export function createServer(bridge) {
+function validMediaSignature(bridge, url, now) {
+  const expires = url.searchParams.get('expires') || '';
+  return /^\d{1,12}$/.test(expires) && Number(expires) > now && Number(expires) <= now + bridge.config.mediaTTL &&
+    equal(url.searchParams.get('sig') || '', bridge.sign(url.pathname, expires));
+}
+
+async function archivedJobResult(archive, job) {
+  const result = archive.get(job.id, job);
+  const storage = job.outputStorage;
+  const now = Math.floor(Date.now() / 1000);
+  if (job.status !== 'completed' || storage?.status !== 'ready' || storage.urlExpiresAt > now) return result;
+  const expires = now + storage.signedUrlSeconds;
+  try {
+    const urls = await Promise.all(job.files.map(file => archive.oss.sign(file.oss, storage.signedUrlSeconds)));
+    if (!(expires > Math.floor(Date.now() / 1000))) throw Error('Expired during signing');
+    if (job.request.kind === 'video') {
+      result.video_url = urls[0];
+      result.video_urls = urls;
+    } else {
+      result.data = urls.map(url => ({url}));
+    }
+    result.download_url_expires_at = expires;
+    return result;
+  } catch {
+    fail('OSS download links are temporarily unavailable', 503, 'oss_unavailable');
+  }
+}
+
+export function createServer(bridge, archive = null) {
   // Bound base64 buffers and the serialized admission backlog independently
   // of generation concurrency. Queries/downloads remain available under load.
   let admissions = 0;
   return httpServer({ requestTimeout: 120000, headersTimeout: 10000, maxHeaderSize: 8192 }, async (req, res) => {
     try {
       const url = new URL(req.url, 'http://bridge.local');
-      const media = /^\/v1\/jobs\/([0-9a-f-]{36})\/content\/(\d{1,2})$/.exec(url.pathname);
+      const media = ['GET', 'HEAD'].includes(req.method) && /^\/v1\/jobs\/([0-9a-f-]{36})\/content\/(\d{1,2})$/.exec(url.pathname);
+      const query = req.method === 'GET' && /^\/v1\/jobs\/([0-9a-f-]{36})$/.exec(url.pathname);
       const bearer = typeof req.headers.authorization === 'string' && equal(req.headers.authorization, 'Bearer ' + bridge.config.token);
-      const expires = url.searchParams.get('expires') || '';
       const now = Math.floor(Date.now() / 1000);
-      const signed = media && /^\d{1,12}$/.test(expires) && Number(expires) > now && Number(expires) <= now + bridge.config.mediaTTL &&
-        equal(url.searchParams.get('sig') || '', bridge.sign(url.pathname, expires));
-      if (!bearer && !(signed && ['GET', 'HEAD'].includes(req.method))) fail('unauthorized', 401);
-      if (media && ['GET', 'HEAD'].includes(req.method)) return await content(bridge, req, res, media[1], Number(media[2]));
+      const currentSigned = !bearer && media && validMediaSignature(bridge, url, now);
+      const archiveSigned = !bearer && media && archive && validMediaSignature(archive, url, now);
+      if (!bearer && !currentSigned && !archiveSigned) fail('unauthorized', 401);
+      if (query || media) {
+        const id = (query || media)[1];
+        let owner = bridge, job;
+        try {
+          job = await bridge.loadJob(id);
+        } catch (error) {
+          if (!archive || error.status !== 404) throw error;
+          owner = archive;
+          job = await archive.loadJob(id);
+        }
+        if (media) {
+          if (!bearer && !(owner === bridge ? currentSigned : archiveSigned)) fail('unauthorized', 401);
+          return await content(owner, req, res, job, Number(media[2]));
+        }
+        const quote = owner.creditQuoteHeader(job);
+        if (quote) res.setHeader('X-Upstream-Credit-Quote', quote);
+        // Observing an active job can start a lease or repair a delivery. The
+        // retired account only reports what was persisted at cutover.
+        const result = owner === bridge ? await bridge.observe(id, job) : await archivedJobResult(archive, job);
+        return json(res, 200, result, req.headers['x-dreamina-receipt'] === 'header-v1');
+      }
       if (req.method === 'GET' && url.pathname === '/healthz') return json(res, 200, { status: bridge.schedulerError || bridge.store?.poisoned ? 'error' : 'ok', storage:bridge.config.storage, stored_jobs:bridge.storedJobs, cached_history:bridge.history.size, queued: [...bridge.jobs.values()].filter(j => !terminal(j)).length,
         waiting: [...bridge.jobs.values()].filter(j => j.status === 'queued').length,
         preparing_requests: bridge.pendingAdmissions.size, preparing_units: bridge.preparingUnits,
@@ -1944,19 +1994,16 @@ export function createServer(bridge) {
             if(typeof raw!=='string' || raw.length>1024)fail('invalid gateway billing reservation');
             try {billing=JSON.parse(raw);}catch {fail('invalid gateway billing reservation');}
           }
-          const result=await bridge.submit(body, req.headers['idempotency-key'], true, billing);
+          const key = req.headers['idempotency-key'];
+          if (archive && typeof key === 'string' && IDEMPOTENCY_KEY.test(key) && await archive.findJobKey(hash(key), false)) {
+            fail('This Idempotency-Key belongs to the previous account. Query the original task.', 409, 'archived_idempotency_key');
+          }
+          const result=await bridge.submit(body, key, true, billing);
           const job=await bridge.loadJob(result.id);
           const quote=bridge.creditQuoteHeader(job);
           if(quote)res.setHeader('X-Upstream-Credit-Quote',quote);
           return json(res,202,result,req.headers['x-dreamina-receipt']==='header-v1');
         } finally { admissions--; }
-      }
-      const query = /^\/v1\/jobs\/([0-9a-f-]{36})$/.exec(url.pathname);
-      if (req.method === 'GET' && query) {
-        const job=await bridge.loadJob(query[1]);
-        const quote=bridge.creditQuoteHeader(job);
-        if(quote)res.setHeader('X-Upstream-Credit-Quote',quote);
-        return json(res,200,await bridge.observe(query[1],job),req.headers['x-dreamina-receipt']==='header-v1');
       }
       fail('not found', 404);
     } catch (error) {

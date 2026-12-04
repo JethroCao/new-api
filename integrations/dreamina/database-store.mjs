@@ -57,6 +57,17 @@ export class DatabaseStore {
 
   constructor(context) {this.context=context;this.queue=Promise.resolve();this.poisoned=false;this.closed=false;}
   assertHealthy() {if(this.closed || this.poisoned)throw storageError();}
+  // A retired profile can serve its receipts and artifacts without taking a
+  // second writer lock or granting the scheduler access to its jobs.
+  readOnlyContext(context) {
+    if(typeof context!=='string' || !HASH.test(context))throw storageError();
+    return Object.freeze({
+      assertHealthy:()=>this.assertHealthy(),
+      initialized:()=>this.initialized(context),
+      get:id=>this.get(id,context),
+      findKey:key=>this.findKey(key,context),
+    });
+  }
   async raw(sql,args=[]) {
     if(this.kind==='postgres') {
       let i=0;return (await this.connection.query(sql.replaceAll('?',()=>'$'+(++i)),args)).rows;
@@ -65,10 +76,14 @@ export class DatabaseStore {
     const stmt=this.connection.prepare(sql);
     return /^SELECT\b/i.test(sql)?stmt.all(...args):stmt.run(...args);
   }
-  operation(fn) {
+  operation(fn,context=this.context) {
     const op=this.queue.then(async()=>{
       this.assertHealthy();
-      try {return await fn();}catch {this.poisoned=true;throw storageError();}
+      try {return await fn();}catch {
+        // Invalid historical rows must not stop the active account's scheduler.
+        if(context===this.context)this.poisoned=true;
+        throw storageError();
+      }
     });
     this.queue=op.catch(()=>{});return op;
   }
@@ -77,11 +92,11 @@ export class DatabaseStore {
     try {const result=await fn();await this.raw('COMMIT');return result;}
     catch(error) {try {await this.raw('ROLLBACK');}catch {}throw error;}
   }
-  initialized() {
+  initialized(context=this.context) {
     return this.operation(async()=>{
-      const [row]=await this.raw('SELECT schema_version FROM dreamina_bridge_contexts WHERE context_id=?',[this.context]);
+      const [row]=await this.raw('SELECT schema_version FROM dreamina_bridge_contexts WHERE context_id=?',[context]);
       if(row && Number(row.schema_version)!==1)throw storageError();return !!row;
-    });
+    },context);
   }
   initialize(jobs,registry) {
     return this.operation(()=>this.transaction(async()=>{
@@ -91,8 +106,8 @@ export class DatabaseStore {
       await this.raw('INSERT INTO dreamina_bridge_contexts(context_id,canvas_payload,schema_version) VALUES(?,?,1)',[this.context,JSON.stringify(registry)]);
     }));
   }
-  validate(job) {
-    if(job.context!==this.context || !UUID.test(job.id) || !HASH.test(job.key) || !HASH.test(job.digest) ||
+  validate(job,context=this.context) {
+    if(job.context!==context || !UUID.test(job.id) || !HASH.test(job.key) || !HASH.test(job.digest) ||
       !['queued','in_progress','completed','failed'].includes(job.status) || !Number.isSafeInteger(job.request?.n) || job.request.n<1 || job.request.n>(job.request.kind==='image'?8:4))throw storageError();
   }
   async insert(job) {
@@ -122,13 +137,13 @@ export class DatabaseStore {
       return ids.map(id=>jobs.get(id)).filter(Boolean);
     });
   }
-  get(id) {return this.operation(async()=>{
-    const [row]=await this.raw('SELECT payload FROM dreamina_bridge_jobs WHERE context_id=? AND id=?',[this.context,id]);
-    if(!row)return undefined;const job=JSON.parse(row.payload);this.validate(job);return job;
-  });}
-  findKey(key) {return this.operation(async()=>{
-    const [row]=await this.raw('SELECT id FROM dreamina_bridge_jobs WHERE context_id=? AND key_hash=?',[this.context,key]);return row?.id;
-  });}
+  get(id,context=this.context) {return this.operation(async()=>{
+    const [row]=await this.raw('SELECT payload FROM dreamina_bridge_jobs WHERE context_id=? AND id=?',[context,id]);
+    if(!row)return undefined;const job=JSON.parse(row.payload);this.validate(job,context);return job;
+  },context);}
+  findKey(key,context=this.context) {return this.operation(async()=>{
+    const [row]=await this.raw('SELECT id FROM dreamina_bridge_jobs WHERE context_id=? AND key_hash=?',[context,key]);return row?.id;
+  },context);}
   active() {return this.operation(async()=>{
     const rows=await this.raw("SELECT payload FROM dreamina_bridge_jobs WHERE context_id=? AND status NOT IN ('completed','failed')",[this.context]);
     return rows.map(row=>{const job=JSON.parse(row.payload);this.validate(job);return job;});
