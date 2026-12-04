@@ -60,8 +60,8 @@ func TestDoubaoVoiceNativeRoutes(t *testing.T) {
 
 	parsedValue, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", map[string]any{"publicTaskId": "task-public"}, map[string]any{
 		"statusCode": 200,
-		"headers":    map[string]any{"X-Api-Request-Id": "task-upstream"},
-		"body":       map[string]any{"X-Api-Message": "OK"},
+		"headers":    map[string]any{"X-Api-Request-Id": "task-upstream", "X-Api-Status-Code": "20000000", "X-Api-Message": "OK"},
+		"body":       map[string]any{},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "task-upstream", decodePluginValue(t, parsedValue)["taskId"])
@@ -89,7 +89,7 @@ func TestDoubaoVoiceNativeRoutes(t *testing.T) {
 	resultValue, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, map[string]any{
 		"audio_info": map[string]any{"duration": 3723},
 		"result":     map[string]any{"text": "识别结果"},
-	}, map[string]any{"status": 200, "headers": map[string]any{"X-Api-Message": "OK"}})
+	}, map[string]any{"status": 200, "headers": map[string]any{"X-Api-Status-Code": "20000000", "X-Api-Message": "OK"}})
 	require.NoError(t, err)
 	assert.Equal(t, "SUCCESS", decodePluginValue(t, resultValue)["status"])
 

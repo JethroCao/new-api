@@ -153,7 +153,7 @@ export function parseSubmitResponse(ctx, resp) {
   const requestId = headerValue(resp.headers, "X-Api-Request-Id") || body.task_id || body.request_id || ctx.publicTaskId;
   const statusCode = responseStatusCode(resp, body);
   const message = responseMessage(resp, body);
-  if (statusCode && statusCode !== "0" && statusCode !== "200" && statusCode !== "OK") {
+  if (statusCode && statusCode !== "0" && statusCode !== "200" && statusCode !== "20000000" && statusCode !== "OK") {
     throw new Error(message || "Doubao Voice submit failed");
   }
   if (message && message.toUpperCase() !== "OK") throw new Error(message);
@@ -173,7 +173,7 @@ export function parseTaskResult(ctx, body, response) {
   const resultBody = plainObject(body) || {};
   const statusCode = responseStatusCode(response, resultBody);
   const message = responseMessage(response, resultBody);
-  if (statusCode && statusCode !== "0" && statusCode !== "200" && statusCode !== "OK") {
+  if (statusCode && statusCode !== "0" && statusCode !== "200" && statusCode !== "20000000" && statusCode !== "OK") {
     return { status: "FAILURE", progress: "100%", reason: message || "Doubao Voice query failed" };
   }
   if (resultBody.result && typeof resultBody.result === "object" && typeof resultBody.result.text === "string") {
