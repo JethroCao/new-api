@@ -47,8 +47,27 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 }
 
 func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
-	if info.RelayMode != constant.RelayModeAudioSpeech {
+	if info.RelayMode != constant.RelayModeAudioSpeech && !isTTS3Native(info) && !isTTS3JSON(info) {
 		return nil, errors.New("unsupported audio relay mode")
+	}
+	if isTTS3JSON(info) {
+		if len(request.NativeBody) == 0 {
+			return nil, errors.New("request body is required")
+		}
+		return bytes.NewReader(request.NativeBody), nil
+	}
+	if isTTS3Native(info) {
+		// The vendor's native endpoint always answers with a JSONL event
+		// stream, so the request is a stream request for logging and metrics.
+		info.IsStream = true
+		// The JSONL stream is not SSE. The shared stream keepalive would write
+		// ": PING" comments into it and pin Content-Type to text/event-stream.
+		info.DisablePing = true
+		body, err := tts3NativeBody(request.NativeBody, info.UpstreamModelName, info.OriginModelName)
+		if err != nil {
+			return nil, err
+		}
+		return bytes.NewReader(body), nil
 	}
 
 	appID, token, err := parseVolcengineAuth(info.ApiKey)
@@ -264,15 +283,30 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			return fmt.Sprintf("%s/api/v3/chat/completions", baseUrl), nil
 		case constant.RelayModeEmbeddings:
 			return fmt.Sprintf("%s/api/v3/embeddings", baseUrl), nil
-		//豆包的图生图也走generations接口: https://www.volcengine.com/docs/82379/1824121
 		case constant.RelayModeImagesGenerations, constant.RelayModeImagesEdits:
 			return fmt.Sprintf("%s/api/v3/images/generations", baseUrl), nil
-		//case constant.RelayModeImagesEdits:
-		//	return fmt.Sprintf("%s/api/v3/images/edits", baseUrl), nil
 		case constant.RelayModeRerank:
 			return fmt.Sprintf("%s/api/v3/rerank", baseUrl), nil
 		case constant.RelayModeResponses:
 			return fmt.Sprintf("%s/api/v3/responses", baseUrl), nil
+		case constant.RelayModeVolcTT3VoiceClone,
+			constant.RelayModeVolcTT3VoiceQuery,
+			constant.RelayModeVolcTT3VoiceDesign:
+			path, ok := tts3JSONPath(info.RelayMode)
+			if !ok {
+				return "", fmt.Errorf("unsupported native voice mode: %d", info.RelayMode)
+			}
+			return tts3EndpointBase(info) + path, nil
+		case constant.RelayModeAudioSpeechNative:
+			base := tts3BaseURL
+			if baseUrl != channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeVolcEngine) {
+				base = baseUrl
+			}
+			request := tts3AudioRequest(info)
+			if request == nil {
+				return "", errors.New("missing native speech request")
+			}
+			return tts3RequestURL(base, request.VoiceID)
 		case constant.RelayModeAudioSpeech:
 			if baseUrl == channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeVolcEngine) {
 				return "wss://openspeech.bytedance.com/api/v1/tts/ws_binary", nil
@@ -286,6 +320,13 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
+
+	if isTTS3Native(info) || isTTS3JSON(info) {
+		if c != nil && c.Request != nil && strings.TrimSpace(c.Request.Header.Get("Accept")) == "" {
+			req.Del("Accept")
+		}
+		return setupTTS3Header(req, info.ApiKey)
+	}
 
 	if info.RelayMode == constant.RelayModeAudioSpeech {
 		parts := strings.Split(info.ApiKey, "|")
@@ -331,6 +372,9 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+	if isTTS3Native(info) || isTTS3JSON(info) {
+		return channel.DoApiRequest(a, c, info, requestBody)
+	}
 	if info.RelayMode == constant.RelayModeAudioSpeech {
 		baseUrl := info.ChannelBaseUrl
 		if baseUrl == "" {
@@ -354,6 +398,14 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		}
 	}
 
+	if isTTS3JSON(info) {
+		return handleTTS3JSONResponse(c, resp, info)
+	}
+
+	if isTTS3Native(info) {
+		return handleTTS3NativeResponse(c, resp, info)
+	}
+
 	if info.RelayMode == constant.RelayModeAudioSpeech {
 		encoding := mapEncoding(c.GetString(contextKeyResponseFormat))
 		if info.IsStream {
@@ -375,7 +427,6 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 				)
 			}
 
-			// Get the WebSocket URL
 			requestURL, urlErr := a.GetRequestURL(info)
 			if urlErr != nil {
 				return nil, types.NewErrorWithStatusCode(

@@ -376,6 +376,7 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
+		&VolcengineTTSVoice{},
 	)
 	if err != nil {
 		return err

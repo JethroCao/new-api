@@ -152,6 +152,15 @@ type RelayInfo struct {
 	// SubscriptionPlanId / SubscriptionPlanTitle are used for logging/UI display.
 	SubscriptionPlanId    int
 	SubscriptionPlanTitle string
+	// VolcengineVoiceSlotQuota is the one-time Volcengine post-paid voice-slot
+	// fee reserved by this request; it is charged on the first synthesis and
+	// added to both pre-consume and settlement.
+	VolcengineVoiceSlotQuota int
+	// VolcengineVoiceSlotClaimAt is the non-zero claim token while this
+	// request owns the slot fee; a failed request releases the claim with it.
+	VolcengineVoiceSlotClaimAt   int64
+	VolcengineVoiceSlotSpeakerId string
+	VolcengineVoiceSlotChannelId int
 	// RequestId is used for idempotent pre-consume/refund
 	RequestId string
 	// SubscriptionAmountTotal / SubscriptionAmountUsedAfterPreConsume are used to compute remaining in logs.

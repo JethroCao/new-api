@@ -1,18 +1,25 @@
 package relay
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"github.com/shopspring/decimal"
 )
 
 // PrepareRequestBilling estimates and reserves one request's charge. Transports
@@ -40,17 +47,36 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeCountTokenFailed)
 	}
+	if info.RelayMode == relayconstant.RelayModeAudioSpeechNative ||
+		info.RelayMode == relayconstant.RelayModeVolcTT3VoiceClone {
+		// Validation already computed the vendor's billable characters; reuse
+		// that quantity so pre-consume stays exact even when CountToken is off.
+		// Voice cloning bills its demo text, not the cloned audio.
+		if request, ok := info.Request.(*dto.AudioRequest); ok {
+			tokens = request.NativeBillingChars
+		}
+	}
 	info.SetEstimatePromptTokens(tokens)
 
 	priceData, err := helper.ModelPriceHelper(c, info, tokens, meta)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 	}
-	if priceData.FreeModel {
+	if apiErr := enforceVolcengineTTS3Pricing(info, priceData); apiErr != nil {
+		return apiErr
+	}
+	if info.RelayMode == relayconstant.RelayModeAudioSpeechNative {
+		claimVolcengineVoiceSlot(c, info, &priceData)
+	}
+	if priceData.FreeModel && info.VolcengineVoiceSlotQuota == 0 {
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
 		return nil
 	}
-	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
+	apiErr := service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
+	if apiErr != nil && info.VolcengineVoiceSlotClaimAt > 0 {
+		releaseVolcengineVoiceSlot(info)
+	}
+	return apiErr
 }
 
 // RefundFailedRequestBilling applies the common final-failure policy after all
@@ -59,10 +85,108 @@ func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, api
 	if apiErr == nil {
 		return nil
 	}
+	// The failed synthesis did not consume the voice slot, so release the claim
+	// and let the next successful synthesis charge the one-time fee.
+	releaseVolcengineVoiceSlot(info)
 	apiErr = service.NormalizeViolationFeeError(apiErr)
 	if info.Billing != nil {
 		info.Billing.Refund(c)
 	}
 	service.ChargeViolationFeeIfNeeded(c, info, apiErr)
 	return apiErr
+}
+
+// enforceVolcengineTTS3Pricing pins each native endpoint to the vendor's billing
+// shape: synthesis and voice cloning bill per character, while voice query and
+// voice design are free. A misconfigured price is rejected before pre-consume.
+func enforceVolcengineTTS3Pricing(info *relaycommon.RelayInfo, priceData hosttypes.PriceData) *types.NewAPIError {
+	switch info.RelayMode {
+	case relayconstant.RelayModeAudioSpeechNative, relayconstant.RelayModeVolcTT3VoiceClone:
+		perCharacter := !priceData.UsePrice
+		if snapshot := info.TieredBillingSnapshot; snapshot != nil {
+			perCharacter = snapshot.EstimatedBillingUnit != billingexpr.BillingUnitRequest
+		}
+		if !priceData.FreeModel && !perCharacter {
+			return types.NewError(
+				fmt.Errorf("%s must use per-character pricing", info.GetBillingModelName()),
+				types.ErrorCodeModelPriceError,
+				types.ErrOptionWithStatusCode(http.StatusBadRequest),
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+	case relayconstant.RelayModeVolcTT3VoiceQuery, relayconstant.RelayModeVolcTT3VoiceDesign:
+		requestPriced := priceData.UsePrice
+		if snapshot := info.TieredBillingSnapshot; snapshot != nil {
+			requestPriced = snapshot.EstimatedBillingUnit == billingexpr.BillingUnitRequest
+		}
+		if !priceData.FreeModel && (!requestPriced || priceData.QuotaToPreConsume != 0) {
+			return types.NewError(
+				fmt.Errorf("%s must use free per-request pricing (fixed(0))", info.GetBillingModelName()),
+				types.ErrorCodeModelPriceError,
+				types.ErrOptionWithStatusCode(http.StatusBadRequest),
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+	}
+	return nil
+}
+
+// claimVolcengineVoiceSlot reserves the vendor's one-time post-paid voice-slot
+// fee on the first synthesis with a voice created through the gateway.
+func claimVolcengineVoiceSlot(c *gin.Context, info *relaycommon.RelayInfo, priceData *hosttypes.PriceData) {
+	request, ok := info.Request.(*dto.AudioRequest)
+	if !ok || request == nil || strings.TrimSpace(request.VoiceID) == "" {
+		return
+	}
+	// ChannelMeta is initialized later by the adaptor helper; the distributor
+	// already placed the selected channel id on the request context.
+	channelId := common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+	if channelId <= 0 {
+		return
+	}
+	claimAt, claimed, err := model.ClaimVolcengineTTSVoiceActivation(channelId, request.VoiceID)
+	if err != nil {
+		logger.LogError(c, common.LogText("failed to claim volcengine voice slot fee for %s: %v", request.VoiceID, err))
+		return
+	}
+	if !claimed {
+		return
+	}
+	surcharge, clamp := common.QuotaFromDecimalChecked(
+		decimal.NewFromFloat(relaycommon.VolcengineTTS3VoiceSlotPrice).
+			Mul(decimal.NewFromFloat(priceData.GroupRatioInfo.GroupRatio)).
+			Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
+	)
+	noteVolcengineQuotaClamp(info, clamp)
+	total, clamp := common.QuotaFromDecimalChecked(
+		decimal.NewFromInt(int64(priceData.QuotaToPreConsume)).Add(decimal.NewFromInt(int64(surcharge))),
+	)
+	noteVolcengineQuotaClamp(info, clamp)
+	priceData.QuotaToPreConsume = total
+	info.VolcengineVoiceSlotQuota = surcharge
+	info.VolcengineVoiceSlotClaimAt = claimAt
+	info.VolcengineVoiceSlotSpeakerId = request.VoiceID
+	info.VolcengineVoiceSlotChannelId = channelId
+}
+
+func releaseVolcengineVoiceSlot(info *relaycommon.RelayInfo) {
+	if info == nil || info.VolcengineVoiceSlotClaimAt <= 0 {
+		return
+	}
+	if err := model.ReleaseVolcengineTTSVoiceActivation(info.VolcengineVoiceSlotChannelId, info.VolcengineVoiceSlotSpeakerId, info.VolcengineVoiceSlotClaimAt); err != nil {
+		common.SysError(common.LogText("failed to release volcengine voice slot claim for %s: %v", info.VolcengineVoiceSlotSpeakerId, err.Error()))
+	}
+	info.VolcengineVoiceSlotClaimAt = 0
+	info.VolcengineVoiceSlotQuota = 0
+	info.VolcengineVoiceSlotSpeakerId = ""
+	info.VolcengineVoiceSlotChannelId = 0
+}
+
+func noteVolcengineQuotaClamp(info *relaycommon.RelayInfo, clamp *common.QuotaClamp) {
+	if clamp == nil || info == nil {
+		return
+	}
+	if info.QuotaClamp == nil {
+		info.QuotaClamp = clamp
+	}
 }

@@ -37,6 +37,12 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 	switch info.RelayMode {
 	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits:
 		err = relay.ImageHelper(c, info)
+	case relayconstant.RelayModeVolcTT3VoiceClone,
+		relayconstant.RelayModeVolcTT3VoiceQuery,
+		relayconstant.RelayModeVolcTT3VoiceDesign:
+		err = relay.AudioHelper(c, info)
+	case relayconstant.RelayModeAudioSpeechNative:
+		fallthrough
 	case relayconstant.RelayModeAudioSpeech:
 		fallthrough
 	case relayconstant.RelayModeAudioTranslation:
@@ -108,6 +114,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
 				helper.StreamErrorData(c, relayFormat, newAPIError)
+				return
+			}
+			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() {
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {

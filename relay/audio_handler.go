@@ -6,6 +6,8 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -71,6 +73,14 @@ func AudioHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	} else {
 		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+	}
+
+	// Record post-paid voices created through the gateway so the one-time
+	// Volcengine voice-slot fee can be charged on their first synthesis.
+	if speakerID := c.GetString(relaycommon.ContextKeyVolcengineCreatedVoice); speakerID != "" {
+		if recordErr := model.EnsureVolcengineTTSVoice(info.ChannelId, speakerID); recordErr != nil {
+			logger.LogError(c, common.LogText("failed to record volcengine TTS voice %s: %s", speakerID, recordErr.Error()))
+		}
 	}
 
 	return nil

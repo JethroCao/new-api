@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,14 +9,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
 
@@ -70,6 +74,161 @@ func GetAndValidAudioRequest(c *gin.Context, relayMode int) (*dto.AudioRequest, 
 	case relayconstant.RelayModeAudioSpeech:
 		if audioRequest.Model == "" {
 			return nil, errors.New("model is required")
+		}
+	case relayconstant.RelayModeAudioSpeechNative:
+		// A native speech request carries the vendor's own body, which the
+		// adaptor forwards as it came. Only the routing identity (model, voice)
+		// and the billing quantity (speech text) are read here.
+		audioRequest.Model = strings.TrimSpace(c.Param("model"))
+		if audioRequest.Model == "" {
+			return nil, errors.New("model is required")
+		}
+		if err := relaycommon.ValidateVolcengineTTS3ModelForMode(audioRequest.Model, relayMode); err != nil {
+			return nil, err
+		}
+		voiceID := strings.TrimSpace(c.Param("voice_id"))
+		if voiceID == "" {
+			return nil, errors.New("voice_id is required")
+		}
+		storage, storageErr := common.GetBodyStorage(c)
+		if storageErr != nil {
+			return nil, storageErr
+		}
+		rawBody, readErr := storage.Bytes()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if !ojson.ValidBytes(rawBody) || !ojson.GetBytesNoCopy(rawBody, "@this").IsObject() {
+			return nil, errors.New("request body must be a valid JSON object")
+		}
+		var (
+			textCount    int
+			ssmlCount    int
+			modelIDCount int
+			textVal      *string
+			ssmlVal      *string
+			memberErr    error
+		)
+		ojson.GetBytesNoCopy(rawBody, "@this").ForEach(func(key, val ojson.Result) bool {
+			switch key.Str {
+			case "text":
+				textCount++
+				if textCount > 1 {
+					memberErr = errors.New("duplicate \"text\" field is not allowed")
+					return false
+				}
+				if val.Type == ojson.Null {
+					return true
+				}
+				if val.Type != ojson.String {
+					memberErr = errors.New("text must be a string")
+					return false
+				}
+				s := val.Str
+				textVal = &s
+			case "ssml":
+				ssmlCount++
+				if ssmlCount > 1 {
+					memberErr = errors.New("duplicate \"ssml\" field is not allowed")
+					return false
+				}
+				if val.Type == ojson.Null {
+					return true
+				}
+				if val.Type != ojson.String {
+					memberErr = errors.New("ssml must be a string")
+					return false
+				}
+				s := val.Str
+				ssmlVal = &s
+			case "model_id":
+				modelIDCount++
+				if modelIDCount > 1 {
+					memberErr = errors.New("duplicate \"model_id\" field is not allowed")
+					return false
+				}
+				if val.Type != ojson.Null && val.Type != ojson.String {
+					memberErr = errors.New("model_id must be a string")
+					return false
+				}
+			}
+			return true
+		})
+		if memberErr != nil {
+			return nil, memberErr
+		}
+		hasText := textVal != nil && *textVal != ""
+		hasSSML := ssmlVal != nil && *ssmlVal != ""
+		if !hasText && !hasSSML {
+			return nil, errors.New("text or ssml is required")
+		}
+		if hasText && hasSSML {
+			return nil, errors.New("text and ssml are mutually exclusive")
+		}
+		if hasText {
+			if strings.TrimSpace(*textVal) == "" {
+				return nil, errors.New("text must not be blank")
+			}
+			if utf8.RuneCountInString(*textVal) > relaycommon.MaxVolcengineTTS3TextRunes {
+				return nil, fmt.Errorf("text must be at most %d characters", relaycommon.MaxVolcengineTTS3TextRunes)
+			}
+			audioRequest.Input = *textVal
+			audioRequest.NativeBillingChars = relaycommon.VolcengineTTS3BillingCharacters(*textVal)
+		} else {
+			if utf8.RuneCountInString(*ssmlVal) > relaycommon.MaxVolcengineTTS3SSMLRunes {
+				return nil, fmt.Errorf("ssml must be at most %d characters", relaycommon.MaxVolcengineTTS3SSMLRunes)
+			}
+			spoken, ssmlErr := relaycommon.ExtractVolcengineSSMLText(*ssmlVal)
+			if ssmlErr != nil {
+				return nil, ssmlErr
+			}
+			if utf8.RuneCountInString(spoken) > relaycommon.MaxVolcengineTTS3TextRunes {
+				return nil, fmt.Errorf("ssml spoken text must be at most %d characters", relaycommon.MaxVolcengineTTS3TextRunes)
+			}
+			chars := relaycommon.VolcengineTTS3BillingCharacters(*ssmlVal)
+			if strings.TrimSpace(spoken) == "" || chars <= 0 {
+				return nil, errors.New("ssml must contain spoken text")
+			}
+			audioRequest.Input = *ssmlVal
+			audioRequest.NativeBillingChars = chars
+		}
+		audioRequest.VoiceID = voiceID
+		audioRequest.NativeBody = bytes.Clone(rawBody)
+	case relayconstant.RelayModeVolcTT3VoiceClone,
+		relayconstant.RelayModeVolcTT3VoiceQuery,
+		relayconstant.RelayModeVolcTT3VoiceDesign:
+		// Voice management calls are synchronous JSON requests; the body is
+		// forwarded as it came and only the routing identity is read here.
+		audioRequest.Model = strings.TrimSpace(c.Param("model"))
+		if audioRequest.Model == "" {
+			return nil, errors.New("model is required")
+		}
+		if err := relaycommon.ValidateVolcengineTTS3ModelForMode(audioRequest.Model, relayMode); err != nil {
+			return nil, err
+		}
+		storage, storageErr := common.GetBodyStorage(c)
+		if storageErr != nil {
+			return nil, storageErr
+		}
+		rawBody, readErr := storage.Bytes()
+		if readErr != nil {
+			return nil, readErr
+		}
+		var body map[string]any
+		if unmarshalErr := common.Unmarshal(rawBody, &body); unmarshalErr != nil {
+			return nil, fmt.Errorf("invalid JSON body: %w", unmarshalErr)
+		}
+		if len(body) == 0 {
+			return nil, errors.New("request body must be an object")
+		}
+		audioRequest.NativeBody = bytes.Clone(rawBody)
+		if relayMode == relayconstant.RelayModeVolcTT3VoiceClone {
+			// Volcengine bills voice-clone demo text (声音复刻 2.0) per rune.
+			demoChars, demoErr := relaycommon.VolcengineVoiceCloneDemoCharacters(rawBody)
+			if demoErr != nil {
+				return nil, demoErr
+			}
+			audioRequest.NativeBillingChars = demoChars
 		}
 	default:
 		if audioRequest.Model == "" {

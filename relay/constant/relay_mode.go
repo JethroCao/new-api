@@ -52,6 +52,17 @@ const (
 
 	RelayModeToolsSearch
 	RelayModeToolsFetch
+
+	// RelayModeAudioSpeechNative serves a vendor's own text-to-speech HTTP
+	// protocol on its native path, with the request body forwarded as it came.
+	RelayModeAudioSpeechNative
+
+	// RelayModeVolcTT3VoiceClone, RelayModeVolcTT3VoiceQuery and
+	// RelayModeVolcTT3VoiceDesign serve the vendor's native voice management
+	// JSON APIs; their bodies are forwarded as they came.
+	RelayModeVolcTT3VoiceClone
+	RelayModeVolcTT3VoiceQuery
+	RelayModeVolcTT3VoiceDesign
 )
 
 func Path2RelayMode(path string) int {
@@ -82,6 +93,14 @@ func Path2RelayMode(path string) int {
 		relayMode = RelayModeToolsSearch
 	} else if strings.HasPrefix(path, "/v1/tools/fetch") {
 		relayMode = RelayModeToolsFetch
+	} else if strings.HasPrefix(path, "/volcengine/v1/tts/") && strings.HasSuffix(path, "/voice-clone") {
+		relayMode = RelayModeVolcTT3VoiceClone
+	} else if strings.HasPrefix(path, "/volcengine/v1/tts/") && strings.HasSuffix(path, "/voice-query") {
+		relayMode = RelayModeVolcTT3VoiceQuery
+	} else if strings.HasPrefix(path, "/volcengine/v1/tts/") && strings.HasSuffix(path, "/voice-design") {
+		relayMode = RelayModeVolcTT3VoiceDesign
+	} else if strings.HasPrefix(path, "/volcengine/v1/text-to-speech/") {
+		relayMode = RelayModeAudioSpeechNative
 	} else if strings.HasPrefix(path, "/v1/audio/speech") {
 		relayMode = RelayModeAudioSpeech
 	} else if strings.HasPrefix(path, "/v1/audio/transcriptions") {

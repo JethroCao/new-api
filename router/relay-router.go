@@ -179,6 +179,30 @@ func SetRelayRouter(router *gin.Engine) {
 		httpRouter.DELETE("/models/:model", controller.RelayNotImplemented)
 	}
 
+	// Volcengine TTS 3.0 native endpoint. The model is part of the path so
+	// channel selection, token model limits and billing keep their usual
+	// identity; the vendor body is forwarded as it came.
+	volcengineRouter := router.Group("/volcengine")
+	volcengineRouter.Use(middleware.RouteTag("relay"))
+	volcengineRouter.Use(middleware.SystemPerformanceCheck())
+	volcengineRouter.Use(middleware.TokenAuth())
+	volcengineRouter.Use(middleware.ModelRequestRateLimit())
+	volcengineRouter.Use(middleware.Distribute())
+	{
+		volcengineRouter.POST("/v1/text-to-speech/:model/:voice_id/streaming", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatOpenAIAudio)
+		})
+		volcengineRouter.POST("/v1/tts/:model/voice-clone", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatOpenAIAudio)
+		})
+		volcengineRouter.POST("/v1/tts/:model/voice-query", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatOpenAIAudio)
+		})
+		volcengineRouter.POST("/v1/tts/:model/voice-design", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatOpenAIAudio)
+		})
+	}
+
 	relayMjRouter := router.Group("/mj")
 	relayMjRouter.Use(middleware.RouteTag("relay"))
 	relayMjRouter.Use(middleware.SystemPerformanceCheck())

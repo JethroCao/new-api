@@ -41,7 +41,7 @@ var newAPIReservedKeys = []string{
 	"oauth", "otp", "pg", "playground", "pricing", "privacy-policy", "profile", "promotion", "rankings",
 	"redemption-codes", "register", "request-processing", "reset", "security", "setup", "sign-in",
 	"sign-up", "subscriptions", "suno", "system-info", "system-settings", "task-plugins", "usage-logs",
-	"user", "user-agreement", "users", "v1", "v1beta", "wallet",
+	"user", "user-agreement", "users", "v1", "v1beta", "volcengine", "wallet",
 }
 
 // NewAPIReservedKeys returns, sorted, the plugin keys new-api refuses because

@@ -56,6 +56,7 @@ var reservedRouteNamespaces = []string{
 	"/task-plugins",
 	"/usage-logs",
 	"/users",
+	"/volcengine",
 	"/wallet",
 }
 

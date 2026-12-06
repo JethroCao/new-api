@@ -36,36 +36,37 @@ func appendToolSurchargeLogInfo(other *model.LogOther, items []ToolSurchargeItem
 }
 
 type textQuotaSummary struct {
-	PromptTokens           int
-	CompletionTokens       int
-	TotalTokens            int
-	CacheTokens            int
-	CacheCreationTokens    int
-	CacheCreationTokens5m  int
-	CacheCreationTokens1h  int
-	CacheCreationTokens12h int
-	ImageTokens            int
-	AudioTokens            int
-	ModelName              string
-	TokenName              string
-	UseTimeSeconds         int64
-	CompletionRatio        float64
-	CacheRatio             float64
-	ImageRatio             float64
-	ModelRatio             float64
-	GroupRatio             float64
-	ModelPrice             float64
-	CacheCreationRatio     float64
-	CacheCreationRatio5m   float64
-	CacheCreationRatio1h   float64
-	CacheCreationRatio12h  float64
-	Quota                  int
-	IsClaudeUsageSemantic  bool
-	UsageSemantic          string
-	AudioInputPrice        float64
-	ToolSurchargeItems     []ToolSurchargeItem
-	ToolCallSurchargeQuota decimal.Decimal
-	FixedPriceBilling      bool
+	PromptTokens            int
+	CompletionTokens        int
+	TotalTokens             int
+	CacheTokens             int
+	CacheCreationTokens     int
+	CacheCreationTokens5m   int
+	CacheCreationTokens1h   int
+	CacheCreationTokens12h  int
+	ImageTokens             int
+	AudioTokens             int
+	ModelName               string
+	TokenName               string
+	UseTimeSeconds          int64
+	CompletionRatio         float64
+	CacheRatio              float64
+	ImageRatio              float64
+	ModelRatio              float64
+	GroupRatio              float64
+	ModelPrice              float64
+	CacheCreationRatio      float64
+	CacheCreationRatio5m    float64
+	CacheCreationRatio1h    float64
+	CacheCreationRatio12h   float64
+	Quota                   int
+	IsClaudeUsageSemantic   bool
+	UsageSemantic           string
+	AudioInputPrice         float64
+	ToolSurchargeItems      []ToolSurchargeItem
+	ToolCallSurchargeQuota  decimal.Decimal
+	VoiceSlotSurchargeQuota int
+	FixedPriceBilling       bool
 }
 
 // hasBillableUsage reports whether this request should incur any charge.
@@ -77,6 +78,7 @@ func (s *textQuotaSummary) hasBillableUsage() bool {
 	return s.FixedPriceBilling || s.TotalTokens > 0 ||
 		(s.IsClaudeUsageSemantic && (s.CacheTokens > 0 || s.CacheCreationTokens > 0 ||
 			s.CacheCreationTokens5m > 0 || s.CacheCreationTokens1h > 0)) ||
+		s.VoiceSlotSurchargeQuota > 0 ||
 		!s.ToolCallSurchargeQuota.IsZero()
 }
 
@@ -438,6 +440,18 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		}
 	}
 
+	// The Volcengine post-paid voice-slot fee is a one-time surcharge reserved
+	// by the first synthesis; add it to the settled quota so the pre-consume
+	// difference is not refunded.
+	if surcharge := relayInfo.VolcengineVoiceSlotQuota; surcharge > 0 {
+		total, clamp := common.QuotaFromDecimalChecked(
+			decimal.NewFromInt(int64(summary.Quota)).Add(decimal.NewFromInt(int64(surcharge))),
+		)
+		noteQuotaClamp(relayInfo, clamp)
+		summary.Quota = total
+		summary.VoiceSlotSurchargeQuota = surcharge
+	}
+
 	for _, item := range summary.ToolSurchargeItems {
 		q := decimal.NewFromFloat(item.Price).
 			Mul(decimal.NewFromInt(int64(item.Count))).
@@ -493,6 +507,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
 	if adminRejectReason != "" {
 		other.SetAdmin("reject_reason", adminRejectReason)
+	}
+	if summary.VoiceSlotSurchargeQuota > 0 {
+		other.SetPublic("volcengine_voice_slot_fee", summary.VoiceSlotSurchargeQuota)
 	}
 	if summary.ImageTokens != 0 {
 		other.SetPublic("image", true)

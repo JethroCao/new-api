@@ -93,6 +93,11 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		}
 		return totalAudioToken, nil
 	}
+	if info.RelayMode == constant2.RelayModeAudioSpeechNative {
+		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.NativeBillingChars > 0 {
+			return audioReq.NativeBillingChars, nil
+		}
+	}
 
 	model := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 	tkm := 0

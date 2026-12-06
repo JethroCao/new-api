@@ -426,7 +426,20 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	var modelRequest ModelRequest
 	shouldSelectChannel := true
 	var err error
-	if modelName := c.GetString("resolved_task_model"); modelName != "" {
+	if strings.HasPrefix(c.Request.URL.Path, "/volcengine/v1/tts/") {
+		modelRequest.Model = c.Param("model")
+		switch {
+		case strings.HasSuffix(c.Request.URL.Path, "/voice-clone"):
+			c.Set("relay_mode", relayconstant.RelayModeVolcTT3VoiceClone)
+		case strings.HasSuffix(c.Request.URL.Path, "/voice-query"):
+			c.Set("relay_mode", relayconstant.RelayModeVolcTT3VoiceQuery)
+		case strings.HasSuffix(c.Request.URL.Path, "/voice-design"):
+			c.Set("relay_mode", relayconstant.RelayModeVolcTT3VoiceDesign)
+		}
+	} else if strings.HasPrefix(c.Request.URL.Path, "/volcengine/v1/text-to-speech/") {
+		modelRequest.Model = c.Param("model")
+		c.Set("relay_mode", relayconstant.RelayModeAudioSpeechNative)
+	} else if modelName := c.GetString("resolved_task_model"); modelName != "" {
 		modelRequest.Model = modelName
 	} else if strings.Contains(c.Request.URL.Path, "/mj/") {
 		relayMode := relayconstant.Path2RelayModeMidjourney(c.Request.URL.Path)

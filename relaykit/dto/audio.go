@@ -17,6 +17,12 @@ type AudioRequest struct {
 	Speed          *float64        `json:"speed,omitempty"`
 	StreamFormat   string          `json:"stream_format,omitempty"`
 	Metadata       json.RawMessage `json:"metadata,omitempty"`
+	// VoiceID, NativeBody and NativeBillingChars carry a vendor-native speech
+	// request that the adaptor forwards as it came; none of them is part of the
+	// OpenAI wire format.
+	VoiceID            string `json:"-"`
+	NativeBody         []byte `json:"-"`
+	NativeBillingChars int    `json:"-"`
 	// vllm-omini
 	TaskType                json.RawMessage `json:"task_type,omitempty"`
 	Language                json.RawMessage `json:"language,omitempty"`
@@ -41,7 +47,7 @@ func (r *AudioRequest) GetTokenCountMeta() *types.TokenCountMeta {
 }
 
 func (r *AudioRequest) IsStream(c *http.Request) bool {
-	return r.StreamFormat == "sse"
+	return r.StreamFormat == "sse" || r.VoiceID != ""
 }
 
 func (r *AudioRequest) SetModelName(modelName string) {
