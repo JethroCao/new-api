@@ -15,6 +15,8 @@ const HAPPYWAN_PROFILE = {
   referenceTaskType: true,
   mediaLimits: { first_frame: 1, last_frame: 1, reference_image: 50, reference_video: 10, reference_audio: 10, file: 1, link: 1 },
   reserveSeconds: 45,
+  // The vendor prices input and output seconds differently.
+  splitSeconds: true,
 };
 const WAN_MODELS = {
   "happywan": HAPPYWAN_PROFILE,
@@ -180,7 +182,7 @@ const QWEN_IMAGE3_USAGE_SCHEMA = {
 
 // Wan video usage facts. The resolution options follow the model's
 // capability table so pricing lists only the tiers the model offers.
-function wanVideoUsageSchema(resolutions, audio) {
+function wanVideoUsageSchema(resolutions, audio, splitSeconds) {
   const resolutionLabels = {};
   for (const resolution of resolutions) resolutionLabels[resolution] = { en: resolution, zh: resolution };
   const schema = {
@@ -190,12 +192,25 @@ function wanVideoUsageSchema(resolutions, audio) {
       unit: "second",
       description: { en: "Video generation unit price", zh: "视频生成单价" },
     },
-    // Requested output video resolution.
-    resolution: {
-      enum: resolutions,
-      enumLabels: resolutionLabels,
-      description: { en: "Output video resolution", zh: "输出视频分辨率" },
-    },
+  };
+  // HappyWan prices input and output seconds differently.
+  if (splitSeconds) {
+    schema.input_seconds = {
+      type: "number",
+      unit: "second",
+      description: { en: "Input video unit price", zh: "视频输入单价" },
+    };
+    schema.output_seconds = {
+      type: "number",
+      unit: "second",
+      description: { en: "Output video unit price", zh: "视频输出单价" },
+    };
+  }
+  // Requested output video resolution.
+  schema.resolution = {
+    enum: resolutions,
+    enumLabels: resolutionLabels,
+    description: { en: "Output video resolution", zh: "输出视频分辨率" },
   };
   // wan2.6-i2v-flash prices audio and silent output differently. parameters.audio
   // defaults to true; the completion usage.audio flag replaces the estimate.
@@ -217,17 +232,18 @@ const WAN_INPUT_BILLED_MODELS = ["wan3.0-video", "wan3.0-video-prime", "happywan
 const WAN_VIDEO_SNAPSHOTS = ["wan2.7-t2v-2026-04-25", "wan2.7-t2v-2026-06-12", "wan2.7-i2v-2026-04-25"];
 const WAN_VIDEO_RESOLUTIONS = ["480P", "720P", "1080P"];
 
-// One usage profile per distinct resolution set and audio option.
+// One usage profile per distinct resolution set, audio option and seconds split.
 function wanVideoUsageProfiles() {
   const profiles = [];
   for (const model of Object.keys(WAN_MODELS).concat(WAN_VIDEO_SNAPSHOTS)) {
     const key = modelKey(model);
     const resolutions = WAN_MODELS[key].resolutions;
     const audio = WAN_AUDIO_VIDEO_MODELS.includes(key);
-    const shape = resolutions.join("/") + (audio ? "+audio" : "");
+    const split = WAN_MODELS[key].splitSeconds === true;
+    const shape = resolutions.join("/") + (audio ? "+audio" : "") + (split ? "+split" : "");
     let profile = profiles.find((entry) => entry.shape === shape);
     if (!profile) {
-      profile = { shape: shape, models: [], schema: wanVideoUsageSchema(resolutions, audio) };
+      profile = { shape: shape, models: [], schema: wanVideoUsageSchema(resolutions, audio, split) };
       profiles.push(profile);
     }
     profile.models.push(model);
@@ -244,7 +260,7 @@ export const meta = {
     en: "Alibaba Cloud Bailian image and video generation (Wan, HappyWan, Qwen-Image, Z-Image)",
     zh: "阿里云百炼图片与视频生成（万相、HappyWan、千问图像、Z-Image）",
   },
-  version: "1.6.0",
+  version: "1.6.1",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
@@ -1259,6 +1275,12 @@ export function extractUsage(ctx) {
   }
   const resolution = body.parameters.size ? videoSize(body.parameters.size).resolution : body.parameters.resolution;
   const facts = { seconds: seconds, resolution: resolution };
+  if (profile.splitSeconds) {
+    // An input video's seconds are unknown before the task runs: the
+    // reservation covers the output, and settlement adds the input.
+    facts.input_seconds = 0;
+    facts.output_seconds = seconds;
+  }
   if (WAN_AUDIO_VIDEO_MODELS.includes(modelKey(body.model))) facts.audio = body.parameters.audio !== false;
   return facts;
 }
@@ -1279,6 +1301,7 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const usage = (body && body.usage) || {};
   const facts = {};
   const model = modelKey(task && (task.upstreamModel || task.model));
+  const split = (WAN_MODELS[model] || {}).splitSeconds === true;
   const inputSeconds = usage.input_video_duration;
   const outputSeconds = usage.output_video_duration ?? usage.duration;
   // Wan3.0 and HappyWan bill an input video together with the output. Partial
@@ -1288,7 +1311,13 @@ export function extractUsageOnComplete(task, taskResult, body) {
   if (inputSeconds != null && outputSeconds != null) {
     if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds) || inputSeconds < 0) facts.seconds = inputSeconds;
     else if (typeof outputSeconds !== "number" || !Number.isFinite(outputSeconds) || outputSeconds < 0) facts.seconds = outputSeconds;
-    else facts.seconds = inputSeconds + outputSeconds;
+    else {
+      facts.seconds = inputSeconds + outputSeconds;
+      if (split) {
+        facts.input_seconds = inputSeconds;
+        facts.output_seconds = outputSeconds;
+      }
+    }
   } else if (!WAN_INPUT_BILLED_MODELS.includes(model)) {
     const seconds = usage.duration ?? usage.output_video_duration ?? output.duration ?? output.duration_seconds;
     if (seconds != null) facts.seconds = seconds;

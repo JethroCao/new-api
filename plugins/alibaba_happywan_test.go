@@ -139,7 +139,7 @@ func TestAlibabaHappyWan(t *testing.T) {
 			"usage":  map[string]any{"video_count": 1, "duration": 15, "input_video_duration": 10, "output_video_duration": 5, "SR": 720},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, map[string]any{"seconds": float64(15), "resolution": "720P"}, roundTrip(t, value))
+		assert.Equal(t, map[string]any{"seconds": float64(15), "input_seconds": float64(10), "output_seconds": float64(5), "resolution": "720P"}, roundTrip(t, value))
 
 		// Partial statistics keep the reservation rather than billing a guess.
 		value, err = plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"model": "happywan", "upstreamModel": "happywan"}, map[string]any{}, map[string]any{
@@ -198,10 +198,22 @@ func TestAlibabaHappyWan(t *testing.T) {
 			}
 			profiled = true
 			_, hasSeconds := profile.Schema["seconds"]
+			_, hasInput := profile.Schema["input_seconds"]
+			_, hasOutput := profile.Schema["output_seconds"]
 			_, hasResolution := profile.Schema["resolution"]
 			assert.True(t, hasSeconds)
+			assert.True(t, hasInput)
+			assert.True(t, hasOutput)
 			assert.True(t, hasResolution)
 		}
 		assert.True(t, profiled)
+		// Other models keep their single billable-seconds field.
+		for _, profile := range plugin.Meta.UsageProfiles {
+			if !slices.Contains(profile.Models, "wan3.0-video") {
+				continue
+			}
+			_, hasInput := profile.Schema["input_seconds"]
+			assert.False(t, hasInput)
+		}
 	})
 }
