@@ -1302,23 +1302,28 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const facts = {};
   const model = modelKey(task && (task.upstreamModel || task.model));
   const split = (WAN_MODELS[model] || {}).splitSeconds === true;
-  const inputSeconds = usage.input_video_duration;
-  const outputSeconds = usage.output_video_duration ?? usage.duration;
-  // Wan3.0 and HappyWan bill an input video together with the output. Partial
-  // statistics cannot establish the total billable duration, so they keep the
-  // reservation. Invalid supplied facts reach the host validator unchanged,
-  // which logs and rejects them.
-  if (inputSeconds != null && outputSeconds != null) {
-    if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds) || inputSeconds < 0) facts.seconds = inputSeconds;
-    else if (typeof outputSeconds !== "number" || !Number.isFinite(outputSeconds) || outputSeconds < 0) facts.seconds = outputSeconds;
-    else {
-      facts.seconds = inputSeconds + outputSeconds;
-      if (split) {
-        facts.input_seconds = inputSeconds;
-        facts.output_seconds = outputSeconds;
+  // Only WAN_INPUT_BILLED_MODELS bill an input video together with the output.
+  // Partial statistics cannot establish the total billable duration, so they
+  // keep the reservation. Invalid supplied facts reach the host validator
+  // unchanged, which logs and rejects them.
+  if (WAN_INPUT_BILLED_MODELS.includes(model)) {
+    const inputSeconds = usage.input_video_duration;
+    const outputSeconds = usage.output_video_duration ?? usage.duration;
+    if (inputSeconds != null && outputSeconds != null) {
+      if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds) || inputSeconds < 0) facts.seconds = inputSeconds;
+      else if (typeof outputSeconds !== "number" || !Number.isFinite(outputSeconds) || outputSeconds < 0) facts.seconds = outputSeconds;
+      else {
+        facts.seconds = inputSeconds + outputSeconds;
+        if (split) {
+          facts.input_seconds = inputSeconds;
+          facts.output_seconds = outputSeconds;
+        }
       }
     }
-  } else if (!WAN_INPUT_BILLED_MODELS.includes(model)) {
+  } else {
+    // Other models bill the output side; a returned input duration must not
+    // inflate the charge. usage.duration is already the total where the vendor
+    // prices a continuation that way.
     const seconds = usage.duration ?? usage.output_video_duration ?? output.duration ?? output.duration_seconds;
     if (seconds != null) facts.seconds = seconds;
   }
