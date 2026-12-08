@@ -1,6 +1,24 @@
 // Protocol capabilities, not prices. Keep defaults and validation shared by
 // native requests, compatibility protocols, and submission billing facts.
+// HappyWan is Bailian's all-in-one video model: text, first/last frame,
+// reference media, editing and extension through one endpoint. It has no
+// prompt extension or seed parameter, keeps up to 50 reference images, and
+// reserves its longest output for a smart duration.
+const HAPPYWAN_PROFILE = {
+  kind: "all",
+  resolutions: ["480P", "720P", "1080P"],
+  defaultResolution: "1080P",
+  maxDuration: 45,
+  defaultDuration: -1,
+  promptExtend: false,
+  seed: false,
+  referenceTaskType: true,
+  mediaLimits: { first_frame: 1, last_frame: 1, reference_image: 50, reference_video: 10, reference_audio: 10, file: 1, link: 1 },
+  reserveSeconds: 45,
+};
 const WAN_MODELS = {
+  "happywan": HAPPYWAN_PROFILE,
+  "happywan-prime": HAPPYWAN_PROFILE,
   "wan3.0-video": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30 },
   "wan3.0-video-prime": { kind: "all", resolutions: ["480P", "720P", "1080P"], defaultResolution: "1080P", maxDuration: 30 },
   "wan2.7-t2v": { kind: "t2v", resolutions: ["720P", "1080P"], defaultResolution: "1080P", maxDuration: 15 },
@@ -191,6 +209,10 @@ function wanVideoUsageSchema(resolutions, audio) {
 }
 
 const WAN_AUDIO_VIDEO_MODELS = ["wan2.6-i2v-flash"];
+// Models that bill an input video together with the output. A completion
+// usage missing either side cannot establish the total billable duration, so
+// it keeps the reservation.
+const WAN_INPUT_BILLED_MODELS = ["wan3.0-video", "wan3.0-video-prime", "happywan", "happywan-prime"];
 // Dated snapshots share the undated model's capabilities through modelKey.
 const WAN_VIDEO_SNAPSHOTS = ["wan2.7-t2v-2026-04-25", "wan2.7-t2v-2026-06-12", "wan2.7-i2v-2026-04-25"];
 const WAN_VIDEO_RESOLUTIONS = ["480P", "720P", "1080P"];
@@ -219,14 +241,16 @@ export const meta = {
   name: "Alibaba Bailian",
   icon: "Bailian.Color",
   description: {
-    en: "Alibaba Cloud Bailian image and video generation (Wan, Qwen-Image, Z-Image)",
-    zh: "阿里云百炼图片与视频生成（万相、千问图像、Z-Image）",
+    en: "Alibaba Cloud Bailian image and video generation (Wan, HappyWan, Qwen-Image, Z-Image)",
+    zh: "阿里云百炼图片与视频生成（万相、HappyWan、千问图像、Z-Image）",
   },
-  version: "1.5.0",
+  version: "1.6.0",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
   models: [
+    "happywan",
+    "happywan-prime",
     "wan3.0-video",
     "wan3.0-video-prime",
     "wan2.7-t2v",
@@ -864,16 +888,29 @@ function convert(ctx) {
   if (image && input.img_url === undefined) input.img_url = image;
   Object.assign(input, objectValue(metadata.input, "metadata.input"));
   const nativeParameters = objectValue(metadata.parameters, "metadata.parameters");
-  const parameters = profile.kind === "speech" ? {} : { prompt_extend: true };
-  for (const key of ["resolution", "ratio", "prompt_extend", "watermark", "audio", "seed", "shot_type"]) {
+  const parameters = profile.kind === "speech" || profile.promptExtend === false ? {} : { prompt_extend: true };
+  for (const key of ["resolution", "ratio", "prompt_extend", "watermark", "audio", "seed", "shot_type", "reference_task_type", "return_last_frame", "output_format"]) {
     if (req[key] !== undefined) parameters[key] = req[key];
   }
   Object.assign(parameters, nativeParameters);
-  for (const key of ["prompt_extend", "watermark", "audio"]) {
+  for (const key of ["prompt_extend", "watermark", "audio", "return_last_frame"]) {
     if (parameters[key] != null && typeof parameters[key] !== "boolean") throw new Error(key + " must be a boolean");
   }
+  if (parameters.reference_task_type != null && !["auto", "reference", "edit", "extend"].includes(parameters.reference_task_type))
+    throw new Error("reference_task_type must be auto, reference, edit or extend");
+  if (parameters.output_format != null && parameters.output_format !== "mp4" && parameters.output_format !== "mov")
+    throw new Error("output_format must be mp4 or mov");
+  if (parameters.seed != null && profile.seed === false) throw new Error(upstreamModel + " does not support seed");
   if (parameters.seed != null && (!Number.isInteger(parameters.seed) || parameters.seed < (profile.kind === "all" ? -1 : 0) || parameters.seed > 2147483647))
     throw new Error("seed must be an integer between " + (profile.kind === "all" ? -1 : 0) + " and 2147483647");
+  // Task type and output options are HappyWan's; other models keep dropping them.
+  if (!profile.referenceTaskType) {
+    for (const key of ["reference_task_type", "return_last_frame", "output_format"]) delete parameters[key];
+  } else {
+    // Wan-only members that HappyWan does not define.
+    for (const key of ["prompt_extend", "shot_type"]) delete parameters[key];
+    for (const key of ["negative_prompt", "template"]) delete input[key];
+  }
 
   const sizeValue = nativeParameters.size ?? req.size;
   const size = sizeValue == null || sizeValue === "" ? {} : videoSize(sizeValue);
@@ -906,7 +943,7 @@ function convert(ctx) {
   const rawDuration = nativeParameters.duration ?? (req.auto_duration === true ? -1 : (req.duration ?? req.seconds));
   if (rawDuration != null && ((typeof rawDuration !== "number" && typeof rawDuration !== "string") || String(rawDuration).trim() === ""))
     throw new Error("duration must be a number");
-  const duration = rawDuration == null ? 5 : Number(rawDuration);
+  const duration = rawDuration == null ? (profile.defaultDuration ?? 5) : Number(rawDuration);
   if (duration === -1 && profile.kind !== "all") throw new Error("duration -1 (smart duration) is only supported by wan3.0 models");
   if (profile.kind === "speech") {
     if (rawDuration != null && (!Number.isFinite(duration) || duration <= 0 || duration >= 20))
@@ -935,7 +972,7 @@ function convert(ctx) {
     const limits =
       profile.kind === "media"
         ? { first_frame: 1, last_frame: 1, driving_audio: 1, first_clip: 1 }
-        : { first_frame: 1, last_frame: 1, reference_image: 10, reference_video: 5, reference_audio: 5, file: 1, link: 1 };
+        : profile.mediaLimits || { first_frame: 1, last_frame: 1, reference_image: 10, reference_video: 5, reference_audio: 5, file: 1, link: 1 };
     for (const media of input.media) {
       if (!media || !Object.prototype.hasOwnProperty.call(limits, media.type) || !trimmed(media.url)) throw new Error("invalid input.media type or url");
       counts[media.type] = (counts[media.type] || 0) + 1;
@@ -950,6 +987,15 @@ function convert(ctx) {
       if ((frames && references) || (counts.file && counts.link) || (counts.last_frame && !counts.first_frame))
         throw new Error("unsupported wan3.0 input.media combination");
       if (!trimmed(input.prompt) && !input.media.length) throw new Error("wan3.0-video requires prompt or input.media");
+      // HappyWan's editing and extension tasks constrain the ratio, duration and media.
+      if (profile.referenceTaskType) {
+        if (parameters.reference_task_type === "edit" && (ratio !== "adaptive" || duration !== -1))
+          throw new Error(upstreamModel + " edit requires ratio adaptive and duration -1");
+        if ((parameters.reference_task_type === "edit" || parameters.reference_task_type === "extend") && !counts.reference_video)
+          throw new Error(upstreamModel + " " + parameters.reference_task_type + " requires a reference_video");
+        if (parameters.reference_task_type === "extend" && input.media.some(function (media) { return media.type !== "reference_video"; }))
+          throw new Error(upstreamModel + " extend accepts only reference_video media");
+      }
     }
     if (!input.media.length) delete input.media;
     delete input.img_url;
@@ -1193,13 +1239,18 @@ export function extractUsage(ctx) {
     return estimate;
   }
   const body = convert(ctx);
-  const kind = modelProfile(body.model).kind;
+  const profile = modelProfile(body.model);
+  const kind = profile.kind;
   const hasVideo = (body.input.media || []).some(function (media) {
     return media.type === "reference_video";
   });
   let seconds = body.parameters.duration;
   if (kind === "speech") seconds = 20;
-  else if (kind === "all" && (hasVideo || seconds === -1)) seconds = 30;
+  else if (profile.reserveSeconds) {
+    // A smart duration reserves the model's longest output; an explicit one is
+    // the reservation, whatever the input video adds at settlement.
+    if (seconds === -1) seconds = profile.reserveSeconds;
+  } else if (kind === "all" && (hasVideo || seconds === -1)) seconds = 30;
   if (ctx.usagePurpose === "billing_ratios") {
     const ratios = { seconds: seconds };
     const resolution = resolutionRatio(body);
@@ -1228,18 +1279,17 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const usage = (body && body.usage) || {};
   const facts = {};
   const model = modelKey(task && (task.upstreamModel || task.model));
-  if (model === "wan3.0-video" || model === "wan3.0-video-prime" || (!model && usage.input_video_duration != null)) {
-    const inputSeconds = usage.input_video_duration;
-    const outputSeconds = usage.output_video_duration ?? usage.duration;
-    // Partial Wan3 statistics cannot establish the total billable duration.
-    // Keep the reservation when either side is missing. Invalid supplied facts
-    // reach the host validator unchanged, which logs and rejects them.
-    if (inputSeconds != null && outputSeconds != null) {
-      if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds) || inputSeconds < 0) facts.seconds = inputSeconds;
-      else if (typeof outputSeconds !== "number" || !Number.isFinite(outputSeconds) || outputSeconds < 0) facts.seconds = outputSeconds;
-      else facts.seconds = inputSeconds + outputSeconds;
-    }
-  } else {
+  const inputSeconds = usage.input_video_duration;
+  const outputSeconds = usage.output_video_duration ?? usage.duration;
+  // Wan3.0 and HappyWan bill an input video together with the output. Partial
+  // statistics cannot establish the total billable duration, so they keep the
+  // reservation. Invalid supplied facts reach the host validator unchanged,
+  // which logs and rejects them.
+  if (inputSeconds != null && outputSeconds != null) {
+    if (typeof inputSeconds !== "number" || !Number.isFinite(inputSeconds) || inputSeconds < 0) facts.seconds = inputSeconds;
+    else if (typeof outputSeconds !== "number" || !Number.isFinite(outputSeconds) || outputSeconds < 0) facts.seconds = outputSeconds;
+    else facts.seconds = inputSeconds + outputSeconds;
+  } else if (!WAN_INPUT_BILLED_MODELS.includes(model)) {
     const seconds = usage.duration ?? usage.output_video_duration ?? output.duration ?? output.duration_seconds;
     if (seconds != null) facts.seconds = seconds;
   }
