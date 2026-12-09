@@ -112,6 +112,8 @@ func TestAlibabaHappyWan(t *testing.T) {
 		mixed := append([]any{map[string]any{"type": "reference_image", "url": "https://cdn.example/ref.png"}}, video...)
 		_, err = submit(t, map[string]any{"model": "happywan", "prompt": "extend it", "media": mixed, "reference_task_type": "extend"})
 		require.ErrorContains(t, err, "extend accepts only reference_video")
+		_, err = submit(t, map[string]any{"model": "happywan", "prompt": "extend it", "media": video, "reference_task_type": "extend", "ratio": "16:9"})
+		require.ErrorContains(t, err, "extend requires ratio adaptive")
 		_, err = submit(t, map[string]any{"model": "happywan", "prompt": "extend it", "media": video, "reference_task_type": "extend"})
 		require.NoError(t, err)
 

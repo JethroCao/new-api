@@ -1005,8 +1005,10 @@ function convert(ctx) {
       if (!trimmed(input.prompt) && !input.media.length) throw new Error("wan3.0-video requires prompt or input.media");
       // HappyWan's editing and extension tasks constrain the ratio, duration and media.
       if (profile.referenceTaskType) {
-        if (parameters.reference_task_type === "edit" && (ratio !== "adaptive" || duration !== -1))
-          throw new Error(upstreamModel + " edit requires ratio adaptive and duration -1");
+        if ((parameters.reference_task_type === "edit" || parameters.reference_task_type === "extend") && ratio !== "adaptive")
+          throw new Error(upstreamModel + " " + parameters.reference_task_type + " requires ratio adaptive");
+        if (parameters.reference_task_type === "edit" && duration !== -1)
+          throw new Error(upstreamModel + " edit requires duration -1");
         if ((parameters.reference_task_type === "edit" || parameters.reference_task_type === "extend") && !counts.reference_video)
           throw new Error(upstreamModel + " " + parameters.reference_task_type + " requires a reference_video");
         if (parameters.reference_task_type === "extend" && input.media.some(function (media) { return media.type !== "reference_video"; }))
