@@ -190,6 +190,32 @@ func TestAlibabaHappyWan(t *testing.T) {
 		assert.Equal(t, float64(45), factsOf(t, requestBody)["seconds"])
 	})
 
+	// HappyWan and wan3.0 share the openai_video renderer, so this covers both.
+	t.Run("the video object carries the upstream result URL", func(t *testing.T) {
+		render := func(t *testing.T, status string, data map[string]any) map[string]any {
+			t.Helper()
+			value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "render"}, map[string]any{}, map[string]any{
+				"task_id":    "task_public",
+				"status":     status,
+				"progress":   "100%",
+				"created_at": 10,
+				"updated_at": 20,
+				"properties": map[string]any{"origin_model_name": "happywan"},
+				"data":       data,
+			})
+			require.NoError(t, err)
+			return roundTrip(t, value)
+		}
+		completed := render(t, "SUCCESS", map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "video_url": "https://upstream.example/v.mp4"}})
+		assert.Equal(t, "https://upstream.example/v.mp4", completed["video_url"])
+		// The legacy results wrapper is read too.
+		legacy := render(t, "SUCCESS", map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "results": map[string]any{"video_url": "https://upstream.example/legacy.mp4"}}})
+		assert.Equal(t, "https://upstream.example/legacy.mp4", legacy["video_url"])
+		// A task without a finished video must not invent one.
+		running := render(t, "IN_PROGRESS", map[string]any{"output": map[string]any{"task_status": "RUNNING"}})
+		assert.NotContains(t, running, "video_url")
+	})
+
 	t.Run("pricing metadata declares the models and their usage fields", func(t *testing.T) {
 		assert.Contains(t, plugin.Meta.Models, "happywan")
 		assert.Contains(t, plugin.Meta.Models, "happywan-prime")

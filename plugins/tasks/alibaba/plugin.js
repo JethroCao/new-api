@@ -1754,6 +1754,10 @@ export const protocols = {
       };
       if (data.code) output.error = { code: data.code, message: data.message || "" };
       else if (outputData.code) output.error = { code: outputData.code, message: outputData.message || "" };
+      // DashScope hands back the finished video as a signed URL valid for about
+      // a day; clients that only read the OpenAI video object get it as is.
+      const url = videoURL(data);
+      if (url) output.video_url = url;
       return output;
     },
   },
