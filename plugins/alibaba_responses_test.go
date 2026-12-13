@@ -43,7 +43,7 @@ func TestAlibabaResponsesProtocol(t *testing.T) {
 	})
 
 	t.Run("selects image and video usage profiles for every declared model", func(t *testing.T) {
-		require.Len(t, plugin.Meta.UsageProfiles, 10)
+		require.Len(t, plugin.Meta.UsageProfiles, 9)
 		covered := make(map[string]bool)
 		for _, profile := range plugin.Meta.UsageProfiles {
 			for _, name := range profile.Models {
@@ -71,11 +71,6 @@ func TestAlibabaResponsesProtocol(t *testing.T) {
 				assert.Equal(t, plugin.Meta.UsageSchema["seconds"], schema["seconds"], name)
 				assert.Equal(t, []string{"720P", "1080P"}, schema["resolution"].Enum, name)
 				assert.Equal(t, "boolean", schema["audio"].Type, name)
-			case name == "happywan" || name == "happywan-prime":
-				// HappyWan prices input and output seconds differently.
-				assert.ElementsMatch(t, []string{"seconds", "input_seconds", "output_seconds", "resolution"}, keysOf(schema), name)
-				assert.Equal(t, "second", schema["input_seconds"].Unit, name)
-				assert.Equal(t, "second", schema["output_seconds"].Unit, name)
 			default:
 				assert.ElementsMatch(t, []string{"seconds", "resolution"}, keysOf(schema), name)
 				assert.Equal(t, plugin.Meta.UsageSchema["seconds"], schema["seconds"], name)
@@ -371,6 +366,7 @@ func TestAlibabaWanModelCapabilities(t *testing.T) {
 	}{
 		{"wan3.0-video", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
 		{"wan3.0-video-prime", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
+		{"happywan", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
 		{"wan2.7-t2v", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-t2v-2026-04-25", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-t2v-2026-06-12", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
@@ -411,6 +407,9 @@ func TestAlibabaWanModelCapabilities(t *testing.T) {
 			assert.Equal(t, wantFacts, facts)
 			assert.Equal(t, tc.input, body["input"])
 			parameters := body["parameters"].(map[string]any)
+			if tc.model == "happywan" {
+				assert.NotContains(t, parameters, "prompt_extend") // not a HappyWan parameter
+			}
 			if tc.size != "" {
 				assert.Equal(t, tc.size, parameters["size"])
 				assert.NotContains(t, parameters, "resolution")
@@ -557,6 +556,7 @@ func TestAlibabaWanDurationValidation(t *testing.T) {
 		invalid []any
 	}{
 		{"wan3.0-video", []int{-1, 2, 30}, []any{0, 1, 31, 2.5}},
+		{"happywan", []int{-1, 2, 45}, []any{0, 1, 46, 2.5}},
 		{"wan2.7-t2v", []int{2, 15}, []any{-1, 0, 1, 16, 2.5}},
 		{"wan2.6-i2v", []int{2, 15}, []any{1, 16}},
 		{"wan2.6-t2v-us", []int{5, 10, 15}, []any{2, 6, 16}},
@@ -626,6 +626,9 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 		{"2.7 continuation counts total duration", "wan2.7-i2v", map[string]any{"duration": 15, "metadata": map[string]any{"input": map[string]any{"media": []any{map[string]any{"type": "first_clip", "url": clip}, map[string]any{"type": "last_frame", "url": last}}}}}, map[string]any{"media": []any{map[string]any{"type": "first_clip", "url": clip}, map[string]any{"type": "last_frame", "url": last}}}, 15},
 		{"Wan3 reference video reserves input and output", "wan3.0-video", map[string]any{"duration": 5, "media": []any{map[string]any{"type": "reference_video", "url": clip}, map[string]any{"type": "reference_audio", "url": audio}}}, map[string]any{"media": []any{map[string]any{"type": "reference_video", "url": clip}, map[string]any{"type": "reference_audio", "url": audio}}}, 30},
 		{"Wan3 frame pair", "wan3.0-video-prime", map[string]any{"images": []string{first, last}, "audio": false}, map[string]any{"media": []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "last_frame", "url": last}}}, 5},
+		{"HappyWan last frame alone", "happywan", map[string]any{"metadata": map[string]any{"input": map[string]any{"media": []any{map[string]any{"type": "last_frame", "url": last}}}}}, map[string]any{"media": []any{map[string]any{"type": "last_frame", "url": last}}}, 5},
+		{"HappyWan reference video reserves its longest output", "happywan", map[string]any{"duration": 5, "media": []any{map[string]any{"type": "reference_video", "url": clip}}}, map[string]any{"media": []any{map[string]any{"type": "reference_video", "url": clip}}}, 45},
+		{"HappyWan takes fifty reference images", "happywan", map[string]any{"prompt": "a cat", "media": slices.Repeat([]any{map[string]any{"type": "reference_image", "url": first}}, 50)}, map[string]any{"prompt": "a cat", "media": slices.Repeat([]any{map[string]any{"type": "reference_image", "url": first}}, 50)}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := maps.Clone(tc.request)
@@ -648,6 +651,8 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 		{"continuation with driving audio", "wan2.7-i2v", []any{map[string]any{"type": "first_clip", "url": clip}, map[string]any{"type": "driving_audio", "url": audio}}},
 		{"mixed frames and references", "wan3.0-video", []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "reference_video", "url": clip}}},
 		{"unknown media type", "wan3.0-video", []any{map[string]any{"type": "first_clip", "url": clip}}},
+		{"HappyWan takes no file media", "happywan", []any{map[string]any{"type": "file", "url": first}}},
+		{"HappyWan reference image limit", "happywan", slices.Repeat([]any{map[string]any{"type": "reference_image", "url": first}}, 51)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{"requestBody": map[string]any{
@@ -669,6 +674,7 @@ func TestAlibabaWanCompletionFactsAndArtifacts(t *testing.T) {
 		{"digital human fractional duration", "wan2.2-s2v", map[string]any{"duration": 18.13, "SR": 480}, map[string]any{"seconds": 18.13, "resolution": "480P"}},
 		{"Wan3 input plus output", "wan3.0-video", map[string]any{"input_video_duration": 4.25, "output_video_duration": 6.5, "duration": 6.5, "SR": 720}, map[string]any{"seconds": 10.75, "resolution": "720P"}},
 		{"Wan3 without reference video", "wan3.0-video-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 8, "SR": 1080}, map[string]any{"seconds": float64(8), "resolution": "1080P"}},
+		{"HappyWan input plus output", "happywan", map[string]any{"input_video_duration": 4.0, "output_video_duration": 8.0, "duration": 12.0, "SR": 720}, map[string]any{"seconds": float64(12), "resolution": "720P"}},
 		{"Wan3 missing input duration preserves reserved seconds", "wan3.0-video", map[string]any{"output_video_duration": 6, "SR": 720}, map[string]any{"resolution": "720P"}},
 		{"2.7 continuation uses total duration", "wan2.7-i2v", map[string]any{"duration": 15, "output_video_duration": 12, "SR": 1080}, map[string]any{"seconds": float64(15), "resolution": "1080P"}},
 		{"2.7 bills the output, not a returned input duration", "wan2.7-i2v", map[string]any{"input_video_duration": 3, "output_video_duration": 12, "SR": 1080}, map[string]any{"seconds": float64(12), "resolution": "1080P"}},
@@ -686,6 +692,9 @@ func TestAlibabaWanCompletionFactsAndArtifacts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			adaptor := taskplugin.New(plugin)
 			task := &model.Task{Properties: model.Properties{OriginModelName: "my-alias", UpstreamModelName: tc.model}}
+			if tc.model == "" {
+				task.Properties.OriginModelName = ""
+			}
 			encoded, err := common.Marshal(map[string]any{
 				"output": map[string]any{"task_status": "SUCCEEDED", "results": map[string]any{"video_url": "https://cdn.example/result.mp4"}},
 				"usage":  tc.usage,
@@ -713,6 +722,36 @@ func TestAlibabaWanCompletionFactsAndArtifacts(t *testing.T) {
 	value, err := plugin.Engine.Call(t.Context(), "buildContentRequest", map[string]any{"artifactKey": "video", "data": map[string]any{"output": map[string]any{"results": map[string]any{"video_url": "https://cdn.example/result.mp4"}}}, "clientRequest": map[string]any{"method": "GET"}})
 	require.NoError(t, err)
 	assert.Equal(t, "https://cdn.example/result.mp4", alibabaObject(t, value)["url"])
+}
+
+func TestAlibabaWan3VideoURL(t *testing.T) {
+	adaptor := taskplugin.New(newAlibabaPlugin(t))
+	const url = "https://cdn.example/video.mp4?expires=123&signature=a%2Bb"
+	for _, tc := range []struct {
+		name, upstream string
+		status         model.TaskStatus
+		output         map[string]any
+	}{
+		{"direct URL", "wan3.0-video", model.TaskStatusSuccess, map[string]any{"task_status": "SUCCEEDED", "video_url": url}},
+		{"legacy results URL", "wan3.0-video-prime", model.TaskStatusSuccess, map[string]any{"task_status": "SUCCEEDED", "results": map[string]any{"video_url": url}}},
+		{"still running", "wan3.0-video", model.TaskStatusInProgress, map[string]any{"task_status": "RUNNING"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &model.Task{TaskID: "task_public", Status: tc.status, Properties: model.Properties{OriginModelName: "my-alias", UpstreamModelName: tc.upstream}}
+			task.SetData(map[string]any{"output": tc.output})
+			body, err := adaptor.ConvertToOpenAIVideo(task)
+			require.NoError(t, err)
+			var video map[string]any
+			require.NoError(t, common.Unmarshal(body, &video))
+			assert.Equal(t, "task_public", video["id"])
+			assert.Equal(t, "my-alias", video["model"])
+			if tc.status == model.TaskStatusSuccess {
+				assert.Equal(t, url, video["video_url"])
+			} else {
+				assert.NotContains(t, video, "video_url")
+			}
+		})
+	}
 }
 
 func TestAlibabaImageSubmission(t *testing.T) {
