@@ -367,6 +367,7 @@ func TestAlibabaWanModelCapabilities(t *testing.T) {
 		{"wan3.0-video", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
 		{"wan3.0-video-prime", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
 		{"happywan", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
+		{"happywan-prime", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
 		{"wan2.7-t2v", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-t2v-2026-04-25", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-t2v-2026-06-12", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
@@ -557,6 +558,7 @@ func TestAlibabaWanDurationValidation(t *testing.T) {
 	}{
 		{"wan3.0-video", []int{-1, 2, 30}, []any{0, 1, 31, 2.5}},
 		{"happywan", []int{-1, 2, 45}, []any{0, 1, 46, 2.5}},
+		{"happywan-prime", []int{-1, 2, 45}, []any{0, 1, 46, 2.5}},
 		{"wan2.7-t2v", []int{2, 15}, []any{-1, 0, 1, 16, 2.5}},
 		{"wan2.6-i2v", []int{2, 15}, []any{1, 16}},
 		{"wan2.6-t2v-us", []int{5, 10, 15}, []any{2, 6, 16}},
@@ -628,6 +630,7 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 		{"Wan3 frame pair", "wan3.0-video-prime", map[string]any{"images": []string{first, last}, "audio": false}, map[string]any{"media": []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "last_frame", "url": last}}}, 5},
 		{"HappyWan last frame alone", "happywan", map[string]any{"metadata": map[string]any{"input": map[string]any{"media": []any{map[string]any{"type": "last_frame", "url": last}}}}}, map[string]any{"media": []any{map[string]any{"type": "last_frame", "url": last}}}, 5},
 		{"HappyWan reference video reserves its longest output", "happywan", map[string]any{"duration": 5, "media": []any{map[string]any{"type": "reference_video", "url": clip}}}, map[string]any{"media": []any{map[string]any{"type": "reference_video", "url": clip}}}, 45},
+		{"HappyWan Prime reference video reserves its longest output", "happywan-prime", map[string]any{"duration": 5, "media": []any{map[string]any{"type": "reference_video", "url": clip}}}, map[string]any{"media": []any{map[string]any{"type": "reference_video", "url": clip}}}, 45},
 		{"HappyWan takes fifty reference images", "happywan", map[string]any{"prompt": "a cat", "media": slices.Repeat([]any{map[string]any{"type": "reference_image", "url": first}}, 50)}, map[string]any{"prompt": "a cat", "media": slices.Repeat([]any{map[string]any{"type": "reference_image", "url": first}}, 50)}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -675,6 +678,7 @@ func TestAlibabaWanCompletionFactsAndArtifacts(t *testing.T) {
 		{"Wan3 input plus output", "wan3.0-video", map[string]any{"input_video_duration": 4.25, "output_video_duration": 6.5, "duration": 6.5, "SR": 720}, map[string]any{"seconds": 10.75, "resolution": "720P"}},
 		{"Wan3 without reference video", "wan3.0-video-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 8, "SR": 1080}, map[string]any{"seconds": float64(8), "resolution": "1080P"}},
 		{"HappyWan input plus output", "happywan", map[string]any{"input_video_duration": 4.0, "output_video_duration": 8.0, "duration": 12.0, "SR": 720}, map[string]any{"seconds": float64(12), "resolution": "720P"}},
+		{"HappyWan Prime input plus output", "happywan-prime", map[string]any{"input_video_duration": 4.0, "output_video_duration": 8.0, "duration": 12.0, "SR": 720}, map[string]any{"seconds": float64(12), "resolution": "720P"}},
 		{"Wan3 missing input duration preserves reserved seconds", "wan3.0-video", map[string]any{"output_video_duration": 6, "SR": 720}, map[string]any{"resolution": "720P"}},
 		{"2.7 continuation uses total duration", "wan2.7-i2v", map[string]any{"duration": 15, "output_video_duration": 12, "SR": 1080}, map[string]any{"seconds": float64(15), "resolution": "1080P"}},
 		{"2.7 bills the output, not a returned input duration", "wan2.7-i2v", map[string]any{"input_video_duration": 3, "output_video_duration": 12, "SR": 1080}, map[string]any{"seconds": float64(12), "resolution": "1080P"}},
