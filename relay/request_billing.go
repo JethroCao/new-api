@@ -1,12 +1,14 @@
 package relay
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -189,4 +191,34 @@ func noteVolcengineQuotaClamp(info *relaycommon.RelayInfo, clamp *common.QuotaCl
 	if info.QuotaClamp == nil {
 		info.QuotaClamp = clamp
 	}
+}
+
+// WaiveEmptyStreamFailure turns a stream the upstream ended without a single
+// event into a failed attempt when the channel does not charge such failures,
+// so the reserved quota is refunded and the attempt is logged as an error.
+// The error carries what the upstream sent instead, if anything. With the
+// switch off the stream settles on the estimate as before. When the handler
+// already ended the client's stream with its own final chunk, another
+// channel's answer would arrive after that end, so the attempt is not
+// retried.
+func WaiveEmptyStreamFailure(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	if !info.ChannelSetting.NoChargeEmptyFailure || !info.StreamStatus.EndedWithoutEvent() {
+		return nil
+	}
+	message := i18n.T(c, i18n.MsgRelayUpstreamNoOutput)
+	if text := info.StreamStatus.NonEventText(); text != "" {
+		detail := text
+		var errResponse dto.GeneralErrorResponse
+		if common.UnmarshalJsonStr(text, &errResponse) == nil {
+			if msg := errResponse.ToMessage(); msg != "" {
+				detail = msg
+			}
+		}
+		message += ": " + detail
+	}
+	var options []types.NewAPIErrorOptions
+	if info.StreamStatus.WroteAfterNoEvent(c.Writer.Size()) {
+		options = append(options, types.ErrOptionWithSkipRetry())
+	}
+	return types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeEmptyResponse, http.StatusBadGateway, options...)
 }
