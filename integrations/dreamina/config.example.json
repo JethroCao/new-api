@@ -28,14 +28,14 @@
       "model": "seedance_2.5_draft",
       "maxCredits": 0
     },
-    "seedance26": {
+    "seedance_2.6": {
       "kind": "video",
-      "model": "seedance26",
+      "model": "seedance_2.6",
       "maxCredits": 0
     },
-    "seedance26_flash": {
+    "seedance_2.6_flash": {
       "kind": "video",
-      "model": "seedance26_flash",
+      "model": "seedance_2.6_flash",
       "maxCredits": 0
     },
     "seedance_2.0_vip": {

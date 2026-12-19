@@ -34,7 +34,7 @@ func TestOfficialSixfoldPricingWithStockRuntime(t *testing.T) {
 	require.NoError(t, err)
 	plugin, err := runtime.CompilePlugin(string(source), runtime.Options{})
 	require.NoError(t, err)
-	assert.Equal(t, "1.8.0", plugin.Meta.Version)
+	assert.Equal(t, "1.9.0", plugin.Meta.Version)
 	output, err = exec.Command("node", "--input-type=module", "-e", `import {buildOfficialPricing} from './official-pricing.mjs';process.stdout.write(JSON.stringify(buildOfficialPricing()))`).CombinedOutput()
 	require.NoError(t, err, string(output))
 	var plan struct{ Expressions map[string]string }

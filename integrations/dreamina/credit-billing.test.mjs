@@ -95,22 +95,22 @@ test('Flash estimates surveyed credits without trusting reference duration hints
 });
 
 test('Seedance 2.6 model names reserve credits and reach the bridge unchanged', async () => {
- const p=await load({models:['seedance26','seedance26_flash']});
- assert.ok(p.meta.models.includes('seedance26'));
- assert.ok(p.meta.models.includes('seedance26_flash'));
+ const p=await load({models:['seedance_2.6','seedance_2.6_flash']});
+ assert.ok(p.meta.models.includes('seedance_2.6'));
+ assert.ok(p.meta.models.includes('seedance_2.6_flash'));
  for(const [model,resolution,credits] of [
-  ['seedance26','720p',148],
-  ['seedance26','1080p',364],
-  ['seedance26_flash','720p',56],
-  ['seedance26_flash','1080p',100],
+  ['seedance_2.6','720p',148],
+  ['seedance_2.6','1080p',364],
+  ['seedance_2.6_flash','720p',56],
+  ['seedance_2.6_flash','1080p',100],
  ]) {
   const c={...ctx,model,upstreamModel:undefined,
    requestBody:{model,prompt:'waves',seconds:4,n:1,resolution}};
   assert.equal(p.buildSubmitRequest(c).body.model,model);
   assert.deepEqual(p.extractUsage(c),{credits,resolution});
  }
- const c={...ctx,model:'seedance26_flash',upstreamModel:undefined,
-  requestBody:{model:'seedance26_flash',prompt:'waves',seconds:4,n:1,resolution:'4k'}};
+ const c={...ctx,model:'seedance_2.6_flash',upstreamModel:undefined,
+  requestBody:{model:'seedance_2.6_flash',prompt:'waves',seconds:4,n:1,resolution:'4k'}};
  assert.throws(()=>p.extractUsage(c),/Unsupported model resolution/);
 });
 
