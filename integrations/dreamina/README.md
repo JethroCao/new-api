@@ -4,7 +4,7 @@ This integration targets official commit `9c2c370a6156b3ac41874231952a938891ac54
 
 ## Components and installation
 
-- `dist/dreamina-cli.js`: uploadable API v1 credit-billing plugin, key `dreamina-cli`, version `1.7.0`. Install through the official task-plugin management API or UI and select it on the bridge channel.
+- `dist/dreamina-cli.js`: uploadable API v1 credit-billing plugin, key `dreamina-cli`, version `1.8.0`. Install through the official task-plugin management API or UI and select it on the bridge channel.
 - `plugin.js`: shared protocol/legacy seconds implementation used by the generator. **Do not upload this source as the credit-billing release.**
 - `bridge.mjs` / `server.mjs`: independent Node.js service running the Canvas CLI; A and B each use their own profile, account/team binding, database context and media directory.
 - `standard-credit-pricing.json`: explicit normal-group price configuration, not host defaults. Its historical 70% benchmark is dated 2026-10-29; it is not a newly checked official price list. Kemeng pricing is outside this configuration.

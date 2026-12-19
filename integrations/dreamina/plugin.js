@@ -1,10 +1,6 @@
 // Self-contained uploadable Task Plugin v1. The Node bridge imports this same
 // catalogue/validator; no Node APIs or imports may be used in this file.
 const SEEDANCE_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
-export const VIDEO_MODEL_ALIASES = {
-  seedance26: 'seedance_2.6',
-  seedance26_flash: 'seedance_2.6_flash',
-};
 export const VIDEO_MODELS = {
   'happyhorse_1.1': { resolutions: ['720P', '1080P'], minSeconds: 4, maxSeconds: 15, promptLimit: 2500, ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '4:5', '5:4', '9:21', '21:9'], frames: 1, references: { total: 9, image: 9, video: 0, audio: 0 }, requireVisual: true },
   'seedance_2.0_fast_vip': { resolutions: ['720p'], minSeconds: 4, maxSeconds: 15, promptLimit: 4000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 12, image: 9, video: 3, audio: 3 }, requireVisual: true },
@@ -13,17 +9,13 @@ export const VIDEO_MODELS = {
   'seedance_2.5': { resolutions: ['480p', '720p', '1080p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 30, video: 10, audio: 10 }, requireVisual: false },
   'seedance_2.5_flash': { resolutions: ['480p', '720p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 10, video: 5, audio: 5 }, requireVisual: false },
   'seedance_2.5_draft': { resolutions: ['480p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 30, video: 10, audio: 10 }, requireVisual: false, draft: true },
-  'seedance_2.6': { resolutions: ['720p', '1080p', '4k'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 30, video: 10, audio: 10 }, requireVisual: false },
-  'seedance_2.6_flash': { resolutions: ['720p', '1080p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 20, image: 10, video: 5, audio: 5 }, requireVisual: false },
+  'seedance26': { resolutions: ['720p', '1080p', '4k'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 30, video: 10, audio: 10 }, requireVisual: false },
+  'seedance26_flash': { resolutions: ['720p', '1080p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 20, image: 10, video: 5, audio: 5 }, requireVisual: false },
   'seedance_pro_fast': { resolutions: ['720p', '1080p'], minSeconds: 5, maxSeconds: 10, promptLimit: 2000, ratios: SEEDANCE_RATIOS, frames: 1 },
   'wan_3.0': { resolutions: ['720P', '1080P'], minSeconds: 4, maxSeconds: 15, promptLimit: 20000, ratios: ['16:9', '4:3', '1:1', '3:4', '9:16'], frames: 2, references: { total: 20, image: 10, video: 5, audio: 5 }, requireVisual: true },
 };
 export function videoModelNames(models = Object.keys(VIDEO_MODELS)) {
-  const names = [...models];
-  for (const [alias, canonical] of Object.entries(VIDEO_MODEL_ALIASES)) {
-    if (names.includes(canonical)) names.push(alias);
-  }
-  return [...new Set(names)];
+  return [...new Set(models)];
 }
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 export const PROMOTION_UNSUPPORTED = '暂不支持样片转正，请直接创建普通视频任务';
@@ -52,7 +44,7 @@ function object(value) { return value && typeof value === 'object' && !Array.isA
 function has(o, key) { return Object.prototype.hasOwnProperty.call(o, key); }
 export function canonicalModel(model) {
   if (model === 'dreamina-video') return 'seedance_2.5';
-  return VIDEO_MODEL_ALIASES[model] || model;
+  return model;
 }
 
 export function normalizeVideo(req, model, allowFileRefs) {

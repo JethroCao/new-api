@@ -1,5 +1,5 @@
 // Opt-in wrapper. Legacy task states keep their frozen credit/seconds facts.
-meta.version='1.7.0';
+meta.version='1.8.0';
 const officialSchema={
   credits:meta.usageSchema.credits,
   video_tokens:{type:'number',unit:'token',description:{en:'Video generation token unit price',zh:'视频生成 token 单价'}},
