@@ -1,6 +1,10 @@
 // Self-contained uploadable Task Plugin v1. The Node bridge imports this same
 // catalogue/validator; no Node APIs or imports may be used in this file.
 const SEEDANCE_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
+export const VIDEO_MODEL_ALIASES = {
+  seedance26: 'seedance_2.6',
+  seedance26_flash: 'seedance_2.6_flash',
+};
 export const VIDEO_MODELS = {
   'happyhorse_1.1': { resolutions: ['720P', '1080P'], minSeconds: 4, maxSeconds: 15, promptLimit: 2500, ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', '4:5', '5:4', '9:21', '21:9'], frames: 1, references: { total: 9, image: 9, video: 0, audio: 0 }, requireVisual: true },
   'seedance_2.0_fast_vip': { resolutions: ['720p'], minSeconds: 4, maxSeconds: 15, promptLimit: 4000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 12, image: 9, video: 3, audio: 3 }, requireVisual: true },
@@ -9,16 +13,25 @@ export const VIDEO_MODELS = {
   'seedance_2.5': { resolutions: ['480p', '720p', '1080p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 30, video: 10, audio: 10 }, requireVisual: false },
   'seedance_2.5_flash': { resolutions: ['480p', '720p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 10, video: 5, audio: 5 }, requireVisual: false },
   'seedance_2.5_draft': { resolutions: ['480p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 30, video: 10, audio: 10 }, requireVisual: false, draft: true },
+  'seedance_2.6': { resolutions: ['720p', '1080p', '4k'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 50, image: 30, video: 10, audio: 10 }, requireVisual: false },
+  'seedance_2.6_flash': { resolutions: ['720p', '1080p'], minSeconds: 4, maxSeconds: 30, promptLimit: 15000, ratios: SEEDANCE_RATIOS, frames: 2, references: { total: 20, image: 10, video: 5, audio: 5 }, requireVisual: false },
   'seedance_pro_fast': { resolutions: ['720p', '1080p'], minSeconds: 5, maxSeconds: 10, promptLimit: 2000, ratios: SEEDANCE_RATIOS, frames: 1 },
   'wan_3.0': { resolutions: ['720P', '1080P'], minSeconds: 4, maxSeconds: 15, promptLimit: 20000, ratios: ['16:9', '4:3', '1:1', '3:4', '9:16'], frames: 2, references: { total: 20, image: 10, video: 5, audio: 5 }, requireVisual: true },
 };
+export function videoModelNames(models = Object.keys(VIDEO_MODELS)) {
+  const names = [...models];
+  for (const [alias, canonical] of Object.entries(VIDEO_MODEL_ALIASES)) {
+    if (names.includes(canonical)) names.push(alias);
+  }
+  return [...new Set(names)];
+}
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 export const PROMOTION_UNSUPPORTED = '暂不支持样片转正，请直接创建普通视频任务';
 export const meta = {
   apiVersion: 1, key: 'dreamina-cli', name: 'Dreamina CLI Video', icon: 'text:即梦', version: '0.3.2',
   'author': { name: 'JethroCao' },
   'description': { en: 'Video generation through the official Dreamina Canvas CLI', zh: '通过官方即梦画布 CLI 生成视频' },
-  'models': Object.keys(VIDEO_MODELS).concat(['dreamina-video']),
+  'models': videoModelNames().concat(['dreamina-video']),
   fetchMode: 'per_task', protocols: ['openai_video'],
   usageSchema: {
     seconds: { type: 'number', unit: 'second', description: { en: 'Video generation unit price', zh: '视频生成单价' } },
@@ -37,7 +50,10 @@ function bounded(value, fallback, min, max, name) {
 }
 function object(value) { return value && typeof value === 'object' && !Array.isArray(value); }
 function has(o, key) { return Object.prototype.hasOwnProperty.call(o, key); }
-export function canonicalModel(model) { return model === 'dreamina-video' ? 'seedance_2.5' : model; }
+export function canonicalModel(model) {
+  if (model === 'dreamina-video') return 'seedance_2.5';
+  return VIDEO_MODEL_ALIASES[model] || model;
+}
 
 export function normalizeVideo(req, model, allowFileRefs) {
   if (!object(req)) throw new Error('JSON object required');
@@ -332,10 +348,10 @@ export function normalizeImage(req, model, allowUploads) {
 }
 
 // Generated credit variant; rebuild with build-credit-plugin.mjs.
-const CREDIT_MODELS=["seedance_2.5","seedance_2.5_flash","seedance_2.5_draft","seedance_2.0_vip","seedance_2.0_fast_vip","seedance_2.0_mini","seedance_pro_fast","happyhorse_1.1","wan_3.0","high_aes_general_v50_flash","jimeng_smart_image_v1","jm_image_model_anycook","jm_image_model_yc_mj82","seedream_4.0","seedream_4.1","seedream_4.5","seedream_4.6","seedream_4.7","seedream_5.0_lite","seedream_5.0_pro","seedream_5.5"];
+const CREDIT_MODELS=["seedance_2.5","seedance_2.5_flash","seedance_2.5_draft","seedance_2.6","seedance_2.6_flash","seedance_2.0_vip","seedance_2.0_fast_vip","seedance_2.0_mini","seedance_pro_fast","happyhorse_1.1","wan_3.0","high_aes_general_v50_flash","jimeng_smart_image_v1","jm_image_model_anycook","jm_image_model_yc_mj82","seedream_4.0","seedream_4.1","seedream_4.5","seedream_4.6","seedream_4.7","seedream_5.0_lite","seedream_5.0_pro","seedream_5.5"];
 // Appended to the shared, self-contained protocol by build-credit-plugin.mjs.
-meta.version='1.6.0';
-meta.models=CREDIT_MODELS.concat(CREDIT_MODELS.includes('seedance_2.5')?['dreamina-video']:[]);
+meta.version='1.7.0';
+meta.models=videoModelNames(CREDIT_MODELS).concat(CREDIT_MODELS.includes('seedance_2.5')?['dreamina-video']:[]);
 meta.usageSchema={
  credits:{type:'number',unit:'credit',description:{en:'Dreamina credit unit price',zh:'即梦积分单价'}},
  resolution:{enum:['480p','720p','1080p','4k'],description:{en:'Output video resolution',zh:'输出视频分辨率'}},
@@ -436,6 +452,8 @@ const CREDIT_RATES = {
  'seedance_2.5': {'480p':[12,9], '720p':[20,13], '1080p':[64,64]},
  'seedance_2.5_flash': {'480p':[7,7], '720p':[19,7]},
  'seedance_2.5_draft': {'480p':[9,9]},
+ 'seedance_2.6': {'720p':[37,37], '1080p':[91,91], '4k':[145,145]},
+ 'seedance_2.6_flash': {'720p':[14,14], '1080p':[25,25]},
  'seedance_2.0_vip': {'720p':[14,14], '1080p':[33,33], '4k':[80,80]},
  'seedance_2.0_fast_vip': {'720p':[6,6]},
  'seedance_2.0_mini': {'720p':[6,6]},

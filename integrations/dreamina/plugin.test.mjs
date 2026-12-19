@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as p from './plugin.js';
-const models = ['happyhorse_1.1', 'seedance_2.0_fast_vip', 'seedance_2.0_mini', 'seedance_2.0_vip', 'seedance_2.5', 'seedance_2.5_draft', 'seedance_pro_fast', 'wan_3.0'];
+const models = ['happyhorse_1.1', 'seedance_2.0_fast_vip', 'seedance_2.0_mini', 'seedance_2.0_vip', 'seedance_2.5', 'seedance_2.5_draft', 'seedance_2.6', 'seedance_2.6_flash', 'seedance_pro_fast', 'wan_3.0'];
 const decode = (value, extra = {}) => p.protocols.openai_video.decodeRequest({ model: value.model || 'seedance_2.5', operation: 'create', body: { kind: 'json', value }, ...extra });
 const driver = intent => ({ ...intent, publicTaskId: 'task-public', baseUrl: 'http://localhost:8787/', apiKey: 'secret' });
 
@@ -24,10 +24,23 @@ test('invalid model/spec/reference combinations are rejected before billing', ()
     assert.throws(() => decode({prompt:'x',...change}));
   }
   assert.throws(()=>decode({model:'seedance_2.0_mini',prompt:'x',seconds:20}));
+  assert.throws(()=>decode({model:'seedance_2.6_flash',prompt:'x',resolution:'4k'}));
   assert.throws(()=>decode({prompt:'x',size:'1280x720',resolution:'1080p'}));
   assert.throws(()=>decode({prompt:'x',mode:'first_last_frame',references:[{type:'audio',url:'https://example.com/a.mp3'}]}));
   assert.throws(()=>decode({prompt:'x',references:[{type:'image',url:'file:///etc/passwd'}]}));
   assert.throws(()=>decode({prompt:'x',references:[{type:'image',resource_id:'secret'}]}));
+});
+
+test('Seedance 2.6 aliases normalize to the live CLI model IDs', () => {
+  for (const [alias, canonical, resolution] of [
+    ['seedance26', 'seedance_2.6', '4k'],
+    ['seedance26_flash', 'seedance_2.6_flash', '1080p'],
+  ]) {
+    assert.ok(p.meta.models.includes(alias));
+    const intent = decode({model: alias, prompt: 'waves', seconds: 4, resolution});
+    assert.equal(intent.requestBody.model, canonical);
+    assert.equal(p.buildSubmitRequest(driver(intent)).body.model, canonical);
+  }
 });
 
 test('multipart files keep ordering and host refs while all quantities are validated', () => {

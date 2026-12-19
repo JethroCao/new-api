@@ -28,6 +28,16 @@
       "model": "seedance_2.5_draft",
       "maxCredits": 0
     },
+    "seedance_2.6": {
+      "kind": "video",
+      "model": "seedance_2.6",
+      "maxCredits": 0
+    },
+    "seedance_2.6_flash": {
+      "kind": "video",
+      "model": "seedance_2.6_flash",
+      "maxCredits": 0
+    },
     "seedance_2.0_vip": {
       "kind": "video",
       "model": "seedance_2.0_vip",
