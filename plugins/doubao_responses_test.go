@@ -289,12 +289,16 @@ func TestDoubaoImageSubmission(t *testing.T) {
 func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 	_, plugin := newDoubaoPlugin(t)
 	const (
-		pro10  = "doubao-seedance-1-0-pro-250528"
-		pro15  = "doubao-seedance-1-5-pro-251215"
-		v20    = "doubao-seedance-2-0-260128"
-		fast20 = "doubao-seedance-2-0-fast-260128"
-		mini20 = "doubao-seedance-2-0-mini-260615"
-		v25    = "doubao-seedance-2-5-260628"
+		pro10            = "doubao-seedance-1-0-pro-250528"
+		pro15            = "doubao-seedance-1-5-pro-251215"
+		v20              = "doubao-seedance-2-0-260128"
+		fast20           = "doubao-seedance-2-0-fast-260128"
+		mini20           = "doubao-seedance-2-0-mini-260615"
+		v25              = "doubao-seedance-2-5-260628"
+		v25Overseas      = "dreamina-seedance-2-5-260628"
+		v25FlashOverseas = "dreamina-seedance-2-5-flash-261115"
+		v26Overseas      = "dreamina-seedance-2-6-261215"
+		v26FlashOverseas = "dreamina-seedance-2-6-flash-261215"
 	)
 	families := []struct {
 		models      []string
@@ -305,7 +309,8 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{[]string{pro15}, []string{"480p", "720p", "1080p"}, []string{"generate_audio", "resolution", "tokens"}},
 		{[]string{v20}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{fast20, mini20}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
-		{[]string{v25}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v25, v25Overseas, v26Overseas, v26FlashOverseas}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v25FlashOverseas}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
 	}
 	profiled := make([]string, 0, len(plugin.Meta.Models))
 	for _, family := range families {
