@@ -98,16 +98,37 @@ test('Seedance 2.6 model names reserve credits and reach the bridge unchanged', 
  const p=await load({models:['seedance_2.6','seedance_2.6_flash']});
  assert.ok(p.meta.models.includes('seedance_2.6'));
  assert.ok(p.meta.models.includes('seedance_2.6_flash'));
- for(const [model,resolution,credits] of [
-  ['seedance_2.6','720p',148],
-  ['seedance_2.6','1080p',364],
-  ['seedance_2.6_flash','720p',56],
-  ['seedance_2.6_flash','1080p',100],
+ for(const [model,resolution,plain,ref,width,height] of [
+  ['seedance_2.6','720p',26,20,1280,720],
+  ['seedance_2.6','1080p',64,64,1920,1080],
+  ['seedance_2.6','4k',99,99,3840,2160],
+  ['seedance_2.6_flash','720p',4,4,1280,720],
+  ['seedance_2.6_flash','1080p',18,18,1920,1080],
  ]) {
-  const c={...ctx,model,upstreamModel:undefined,
-   requestBody:{model,prompt:'waves',seconds:4,n:1,resolution}};
-  assert.equal(p.buildSubmitRequest(c).body.model,model);
-  assert.deepEqual(p.extractUsage(c),{credits,resolution});
+  for (const input of [0,2,10]) {
+   const references=input?[{type:'video',url:'https://example.com/ref.mp4'}]:[];
+   const c={...ctx,model,upstreamModel:undefined,requestBody:{model,prompt:'waves',seconds:5,n:1,resolution,references}};
+   const submit=p.buildSubmitRequest(c);
+   assert.equal(submit.body.model,model);
+   const billing=JSON.parse(submit.headers['X-Dreamina-Billing']);
+   assert.equal(billing.pricing_policy,OFFICIAL_POLICY);
+   const reserve=p.extractUsage(c);
+   assert.equal(reserve.credits,input?35*ref:5*plain);
+   assert.equal(reserve.reference_video,input>0);
+   const receipt={...ack,model,n:1,mode:submit.body.mode,resolution,billing};
+   const {state}=p.parseSubmitResponse(c,{body:receipt});
+   const poll={taskId:receipt.id,publicTaskId:c.publicTaskId,state};
+   const usage=officialUsage(state.officialRequest,input,[{width,height,duration:5,fps:24}]);
+   const body={...receipt,status:'completed',video_count:1,terminal_proof:true,delivery_verified:true,
+     billing:{...billing,credits:(input+5)*(input?ref:plain),basis:'accepted_quote',official_usage:usage}};
+   const result=p.parseTaskResult(poll,body,{status:200});
+   assert.equal(result.status,'SUCCESS');
+   const final=p.extractUsageOnComplete(poll,result,body);
+   assert.equal(final.video_tokens,(input?Math.max(9,5+input):5)*width*height*24/1024);
+   assert.equal(final.reference_video,input>0);
+   assert.ok(final.video_tokens<=reserve.video_tokens);
+   assert.equal(p.parseTaskResult(poll,{...body,billing:{...body.billing,official_usage:undefined}},{status:200}).status,'UNKNOWN');
+  }
  }
  const c={...ctx,model:'seedance_2.6_flash',upstreamModel:undefined,
   requestBody:{model:'seedance_2.6_flash',prompt:'waves',seconds:4,n:1,resolution:'4k'}};

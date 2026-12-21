@@ -1,7 +1,8 @@
 // Published formula estimates, not Ark-reported completion_tokens. The Canvas
 // CLI does not return those tokens. Prices remain in host expressions.
 export const OFFICIAL_POLICY = 'official-formula-2026-11-23';
-export const OFFICIAL_MODELS = ['seedance_2.5','seedance_2.5_flash','seedance_2.5_draft',
+export const SEEDANCE_26_MODELS = ['seedance_2.6','seedance_2.6_flash'];
+export const OFFICIAL_MODELS = [...SEEDANCE_26_MODELS,'seedance_2.5','seedance_2.5_flash','seedance_2.5_draft',
   'seedance_2.0_vip','seedance_2.0_fast_vip','seedance_2.0_mini','seedance_pro_fast',
   'happyhorse_1.1','wan_3.0','seedream_4.0','seedream_4.5','seedream_5.0_lite','seedream_5.0_pro','seedream_5.5'];
 
@@ -22,7 +23,7 @@ export function officialRequest(request) {
     reference_video:request.references.some(r=>r.type==='video')};
 }
 export function officialReferenceLimit(model) {
-  return model.startsWith('seedance_2.5')?30.2:model==='wan_3.0'?15:15.4;
+  return model.startsWith('seedance_2.5') || SEEDANCE_26_MODELS.includes(model) ? 30.2 : model==='wan_3.0'?15:15.4;
 }
 export function officialUsage(r, inputSeconds, outputs) {
   if (!OFFICIAL_MODELS.includes(r.model) || !Number.isInteger(r.n) || r.n<1 || r.n>4 ||
