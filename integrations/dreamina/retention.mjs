@@ -1,6 +1,7 @@
 import {readdir,lstat,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 export const MEDIA_RETENTION_SECONDS=8*60*60;
+const LOCAL_CACHE_SECONDS=4*60*60;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const mediaName=/^([0-9a-f-]{36})-(?:input-\d+\.[a-z0-9]{1,8}|\d+\.bin(?:\.part)?)$/;
 const timestamp=n=>Number.isSafeInteger(n)&&n>0?n:undefined;
@@ -9,8 +10,15 @@ export function mediaDeadlines(job){
  const completed=timestamp(job.completed_at),downloaded=timestamp(job.timings?.download_completed_at_ms);
  const delivered=downloaded?Math.floor(downloaded/1000):completed;
  const end=completed||(job.status==='completed'?delivered:undefined);
- const remote=job.outputStorage?.status==='ready';
- return {...(remote && delivered?{local_content_expires_at:delivered+MEDIA_RETENTION_SECONDS}:{}),...(end?{input_expires_at:end+MEDIA_RETENTION_SECONDS}:{}),...(!remote&&job.status==='completed'&&delivered?{content_expires_at:Math.min(delivered+MEDIA_RETENTION_SECONDS,timestamp(job.deliveryExpiresAt)||Infinity)}:{})};
+ const deadlines={};
+ if(end)deadlines.input_expires_at=end+LOCAL_CACHE_SECONDS;
+ if(job.status==='completed' && job.outputStorage?.status==='ready'){
+  // The bridge marks completion only after uploading and signing every file.
+  if(completed)deadlines.local_content_expires_at=completed+LOCAL_CACHE_SECONDS;
+ }else if(job.status==='completed' && delivered){
+  deadlines.content_expires_at=Math.min(delivered+MEDIA_RETENTION_SECONDS,timestamp(job.deliveryExpiresAt)||Infinity);
+ }
+ return deadlines;
 }
 export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.now(),onError=()=>{},remove=unlink}){
  const groups=new Map();
@@ -24,12 +32,22 @@ export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.n
   const batch=ids.slice(offset,offset+50),jobs=await loadJobs(batch);
   for(const id of batch){
    const job=jobs.get(id);if(!job||job.id!==id||isBusy(id))continue;
+   if(job.outputStorage?.status==='uploading' || (job.status==='completed' && job.outputStorage && job.outputStorage.status!=='ready'))continue;
    const deadlines=mediaDeadlines(job);
+   if(!deadlines.input_expires_at)continue;
+   // Failed outputs and partial downloads keep their original recovery window.
+   const recoveryExpires=timestamp(job.completed_at)?job.completed_at+MEDIA_RETENTION_SECONDS:undefined;
    for(const name of groups.get(id)){
     const input=(job.inputs||[]).some(f=>f.filename===name);
-    const output=(job.files||[]).some(f=>f.filename===name);
+    const output=(job.files||[]).find(f=>f.filename===name);
     const partial=Array.from({length:Number.isSafeInteger(job.request?.n)&&job.request.n<=8?job.request.n:0},(_,i)=>id+'-'+i+'.bin.part').includes(name);
-    const expires=output?(deadlines.local_content_expires_at||deadlines.content_expires_at||deadlines.input_expires_at):input||partial?deadlines.input_expires_at:undefined;
+    let expires;
+    if(output && job.outputStorage?.status==='ready'){
+     if(!output.oss?.key)continue;
+     expires=deadlines.local_content_expires_at;
+    }else if(output)expires=deadlines.content_expires_at || recoveryExpires;
+    else if(partial)expires=recoveryExpires;
+    else if(input)expires=deadlines.input_expires_at;
     if(!expires||now<expires*1000||isBusy(id))continue;
     try{
      const path=join(dataDir,name),info=await lstat(path);if(!info.isFile())continue;
