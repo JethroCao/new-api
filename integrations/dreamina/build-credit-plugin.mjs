@@ -3,6 +3,7 @@ import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {IMAGE_MODELS} from './image-models.js';
 import {VIDEO_MODELS,PROMOTION_UNSUPPORTED} from './plugin.js';
+import {SEEDANCE_26_MODELS} from './official-usage.js';
 
 // Keep sale/procurement prices in the host, outside the generated plugin.
 export async function buildCreditPlugin(config) {
@@ -21,11 +22,11 @@ export async function buildCreditPlugin(config) {
  }
  const images=await readFile(new URL('./image-models.js',import.meta.url),'utf8');
  let built=source+'\n'+images+'\n// Generated credit variant; rebuild with build-credit-plugin.mjs.\nconst CREDIT_MODELS='+JSON.stringify(models)+';\n'+await readFile(new URL('./credit-hooks.js',import.meta.url),'utf8');
- if(config.officialFormula) {
+ if(config.officialFormula || models.some(model=>SEEDANCE_26_MODELS.includes(model))) {
   for(const name of ['extractUsage','buildSubmitRequest','parseSubmitResponse','parseTaskResult','extractUsageOnComplete']) {
    built=built.replace('export function '+name+'(','function legacy_'+name+'(');
   }
-  built+='\n'+await readFile(new URL('./official-usage.js',import.meta.url),'utf8')+'\n'+await readFile(new URL('./official-hooks.js',import.meta.url),'utf8');
+  built+='\nconst ALL_OFFICIAL='+Boolean(config.officialFormula)+';\n'+await readFile(new URL('./official-usage.js',import.meta.url),'utf8')+'\n'+await readFile(new URL('./official-hooks.js',import.meta.url),'utf8');
  }
  return built;
 }

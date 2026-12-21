@@ -1,5 +1,4 @@
 // Opt-in wrapper. Legacy task states keep their frozen credit/seconds facts.
-meta.version='1.9.0';
 const officialSchema={
   credits:meta.usageSchema.credits,
   video_tokens:{type:'number',unit:'token',description:{en:'Video generation token unit price',zh:'视频生成 token 单价'}},
@@ -11,18 +10,30 @@ const officialSchema={
   resolution:meta.usageSchema.resolution,
 };
 const officialExample={label:'720p · 5s',facts:{credits:100,video_tokens:108000,video_seconds:0,image_count:0,large_image_count:0,input_images:0,reference_video:false,resolution:'720p'}};
-meta.usageSchema=officialSchema;
-meta.usageExamples=[officialExample];
-if(imageModels.length) meta.usageProfiles=[{models:imageModels,schema:{...officialSchema,
+if (!ALL_OFFICIAL) {
+  const models=SEEDANCE_26_MODELS.filter(model=>CREDIT_MODELS.includes(model));
+  meta.usageProfiles=[...(meta.usageProfiles||[]),{models,schema:officialSchema,examples:[officialExample]}];
+} else {
+  meta.usageSchema=officialSchema;
+  meta.usageExamples=[officialExample];
+  if(imageModels.length) meta.usageProfiles=[{models:imageModels,schema:{...officialSchema,
   resolution:{enum:['1k','1.5k','2k','4k'],description:{en:'Output image resolution',zh:'输出图片分辨率'}}},
   examples:[{label:'2K · 1 image',facts:{...officialExample.facts,credits:1,video_tokens:0,image_count:1,large_image_count:1,resolution:'2k'}}]}];
+}
+
+function usesOfficialFormula(ctx) {
+  return ALL_OFFICIAL || SEEDANCE_26_MODELS.includes(ctx.upstreamModel || ctx.model);
+}
 
 export function extractUsage(ctx) {
+  if (!usesOfficialFormula(ctx)) return legacy_extractUsage(ctx);
+  if (ctx.usagePurpose==='billing_ratios') throw Error('Configure a video token billing expression for this model');
   const request=creditOutbound(ctx);
   return {...officialUsage(officialRequest(request)),credits:reservation(ctx,request).reserved_credits};
 }
 export function buildSubmitRequest(ctx) {
   const result=legacy_buildSubmitRequest(ctx);
+  if (!usesOfficialFormula(ctx)) return result;
   officialRequest(creditOutbound(ctx));
   const billing=JSON.parse(result.headers['X-Dreamina-Billing']);
   billing.pricing_policy=OFFICIAL_POLICY;
@@ -30,6 +41,7 @@ export function buildSubmitRequest(ctx) {
   return result;
 }
 export function parseSubmitResponse(ctx,response) {
+  if (!usesOfficialFormula(ctx)) return legacy_parseSubmitResponse(ctx,response);
   const body=receiptBody(response.body,response);
   if(body?.billing?.pricing_policy!==OFFICIAL_POLICY) throw Error('Bridge does not support the configured official pricing policy');
   const result=legacy_parseSubmitResponse(ctx,response);

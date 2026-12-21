@@ -342,7 +342,7 @@ export function normalizeImage(req, model, allowUploads) {
 // Generated credit variant; rebuild with build-credit-plugin.mjs.
 const CREDIT_MODELS=["seedance_2.5","seedance_2.5_flash","seedance_2.5_draft","seedance_2.6","seedance_2.6_flash","seedance_2.0_vip","seedance_2.0_fast_vip","seedance_2.0_mini","seedance_pro_fast","happyhorse_1.1","wan_3.0","high_aes_general_v50_flash","jimeng_smart_image_v1","jm_image_model_anycook","jm_image_model_yc_mj82","seedream_4.0","seedream_4.1","seedream_4.5","seedream_4.6","seedream_4.7","seedream_5.0_lite","seedream_5.0_pro","seedream_5.5"];
 // Appended to the shared, self-contained protocol by build-credit-plugin.mjs.
-meta.version='1.9.0';
+meta.version='1.9.1';
 meta.models=videoModelNames(CREDIT_MODELS).concat(CREDIT_MODELS.includes('seedance_2.5')?['dreamina-video']:[]);
 meta.usageSchema={
  credits:{type:'number',unit:'credit',description:{en:'Dreamina credit unit price',zh:'即梦积分单价'}},
@@ -444,8 +444,9 @@ const CREDIT_RATES = {
  'seedance_2.5': {'480p':[12,9], '720p':[20,13], '1080p':[64,64]},
  'seedance_2.5_flash': {'480p':[7,7], '720p':[19,7]},
  'seedance_2.5_draft': {'480p':[9,9]},
- 'seedance_2.6': {'720p':[37,37], '1080p':[91,91], '4k':[145,145]},
- 'seedance_2.6_flash': {'720p':[14,14], '1080p':[25,25]},
+ // Team Canvas quotes, 2026-12-19. Only the bridge reservation uses these.
+ 'seedance_2.6': {'720p':[26,20], '1080p':[64,64], '4k':[99,99]},
+ 'seedance_2.6_flash': {'720p':[4,4], '1080p':[18,18]},
  'seedance_2.0_vip': {'720p':[14,14], '1080p':[33,33], '4k':[80,80]},
  'seedance_2.0_fast_vip': {'720p':[6,6]},
  'seedance_2.0_mini': {'720p':[6,6]},
@@ -455,6 +456,7 @@ const CREDIT_RATES = {
 };
 // The official limit applies to the sum, not each reference separately.
 const REFERENCE_VIDEO_SECONDS = {
+ 'seedance_2.6':30.2, 'seedance_2.6_flash':30.2,
  'seedance_2.5':30.2, 'seedance_2.5_draft':30.2, 'seedance_2.5_flash':30.2,
  'seedance_2.0_vip':15.4, 'seedance_2.0_fast_vip':15.4,
  'seedance_2.0_mini':15.4, 'wan_3.0':15,
@@ -473,14 +475,14 @@ function reservation(ctx,r=creditOutbound(ctx)) {
  if(!Number.isSafeInteger(credits) || credits<1 || credits>1000000000)throw Error('Invalid estimated credits');
  return {version:2,request_id:ctx.publicTaskId,reserved_credits:credits};
 }
-export function extractUsage(ctx) {
+function legacy_extractUsage(ctx) {
   if (ctx.usagePurpose === 'billing_ratios') {
     throw Error('Configure a credit billing expression for this Dreamina model');
   }
   const r=creditOutbound(ctx);
   return {credits:reservation(ctx,r).reserved_credits,resolution:r.resolution.toLowerCase()};
 }
-export function buildSubmitRequest(ctx) {
+function legacy_buildSubmitRequest(ctx) {
  const r=creditOutbound(ctx), result=bridgeSubmit(ctx,r);
  result.headers['X-Dreamina-Billing']=JSON.stringify(reservation(ctx,r));
  result.headers['X-Dreamina-Receipt']='header-v1';
@@ -514,7 +516,7 @@ function receiptBody(body, response) {
  }
  return {...body,billing:receipt.billing};
 }
-export function parseSubmitResponse(ctx, response) {
+function legacy_parseSubmitResponse(ctx, response) {
   const body=receiptBody(response.body,response);
   const result = seconds_parseSubmitResponse(ctx, {...response,body});
   const {billing: privateReceipt, ...publicData}=result.taskData;
@@ -647,7 +649,7 @@ function completionUsage(ctx, body, evidence) {
   return {credits: evidence.credits * delivered / body.n, resolution: ctx.state.billing.resolution.toLowerCase()};
 }
 
-export function parseTaskResult(ctx, body, response) {
+function legacy_parseTaskResult(ctx, body, response) {
   if (response && response.status !== 200) throw Error('Bridge query is temporarily unavailable');
   let result;
   try {
@@ -693,7 +695,7 @@ export function parseTaskResult(ctx, body, response) {
   }
 }
 
-export function extractUsageOnComplete(ctx, result, body) {
+function legacy_extractUsageOnComplete(ctx, result, body) {
   if (result.status !== 'SUCCESS' || body?.status !== 'completed') return {};
   if (!has(body,'billing') && body.billing_mode !== 'legacy_seconds') {
     // The stock adaptor passes the newly returned state on result.plugin_state;
@@ -704,4 +706,175 @@ export function extractUsageOnComplete(ctx, result, body) {
     body={...body,billing:state.billingReceipt};
   }
   return completionUsage(ctx, body, billingEvidence(ctx, body));
+}
+
+const ALL_OFFICIAL=false;
+// Published formula estimates, not Ark-reported completion_tokens. The Canvas
+// CLI does not return those tokens. Prices remain in host expressions.
+export const OFFICIAL_POLICY = 'official-formula-2026-11-23';
+export const SEEDANCE_26_MODELS = ['seedance_2.6','seedance_2.6_flash'];
+export const OFFICIAL_MODELS = [...SEEDANCE_26_MODELS,'seedance_2.5','seedance_2.5_flash','seedance_2.5_draft',
+  'seedance_2.0_vip','seedance_2.0_fast_vip','seedance_2.0_mini','seedance_pro_fast',
+  'happyhorse_1.1','wan_3.0','seedream_4.0','seedream_4.5','seedream_5.0_lite','seedream_5.0_pro','seedream_5.5'];
+
+// Official minimum-token tables, 24 fps. Landscape/portrait pairs have equal
+// area. Every supported 2.x duration/ratio row was checked against the table.
+// https://bytedance.larkoffice.com/wiki/FXaYwxzJ5i5Zdik32ipcWzt7nxd
+const OFFICIAL_DIMENSIONS = {
+  '480p':{'16:9':[854,480],'4:3':[752,560],'1:1':[640,640],'21:9':[992,432]},
+  '720p':{'16:9':[1280,720],'4:3':[1112,834],'1:1':[960,960],'21:9':[1470,630]},
+  '1080p':{'16:9':[1920,1080],'4:3':[1664,1248],'1:1':[1440,1440],'21:9':[2206,946]},
+  '4k':{'16:9':[3840,2160],'4:3':[3326,2494],'1:1':[2880,2880],'21:9':[4398,1886]},
+};
+export function officialRequest(request) {
+  if (!OFFICIAL_MODELS.includes(request.model)) throw Error('Official pricing is unavailable for this model');
+  return {model:request.model,kind:request.kind,n:request.n,resolution:request.resolution.toLowerCase(),
+    ratio:request.ratio,...(request.kind==='video'?{seconds:request.seconds}:{}),
+    input_images:request.references.filter(r=>r.type==='image').length,
+    reference_video:request.references.some(r=>r.type==='video')};
+}
+export function officialReferenceLimit(model) {
+  return model.startsWith('seedance_2.5') || SEEDANCE_26_MODELS.includes(model) ? 30.2 : model==='wan_3.0'?15:15.4;
+}
+export function officialUsage(r, inputSeconds, outputs) {
+  if (!OFFICIAL_MODELS.includes(r.model) || !Number.isInteger(r.n) || r.n<1 || r.n>4 ||
+      !Number.isInteger(r.input_images) || r.input_images<0 || r.input_images>30 ||
+      typeof r.reference_video!=='boolean') throw Error('Invalid official billing identity');
+  const estimate=outputs===undefined;
+  const facts={video_tokens:0,video_seconds:0,image_count:0,large_image_count:0,
+    input_images:r.model==='seedream_5.0_pro'?Math.max(r.input_images-1,0):r.input_images,
+    reference_video:r.reference_video,resolution:r.resolution};
+  if (r.kind==='image') {
+    if (estimate) {facts.image_count=r.n;facts.large_image_count=r.n;return facts;}
+    if (!Array.isArray(outputs) || !outputs.length || outputs.length>r.n) throw Error('Invalid delivered images');
+    for (const out of outputs) {
+      if (!Number.isSafeInteger(out.width) || !Number.isSafeInteger(out.height) ||
+          out.width<1 || out.height<1 || out.width>16384 || out.height>16384) throw Error('Invalid image dimensions');
+      facts.image_count++;
+      if (out.width*out.height>2610000) facts.large_image_count++;
+      if (r.model==='seedream_5.5' && out.width*out.height>4630000) throw Error('Image exceeds the published pricing range');
+    }
+    return facts;
+  }
+  if (!Number.isInteger(r.seconds) || r.seconds<4 || r.seconds>30) throw Error('Invalid output duration');
+  if (estimate) inputSeconds=r.reference_video?officialReferenceLimit(r.model):0;
+  if (!Number.isFinite(inputSeconds) || inputSeconds<0 || inputSeconds>officialReferenceLimit(r.model) ||
+      (!r.reference_video && inputSeconds!==0) || (r.reference_video && inputSeconds===0)) throw Error('Invalid measured input video duration');
+  const ratio={'9:16':'16:9','3:4':'4:3'}[r.ratio]||r.ratio;
+  const dims=OFFICIAL_DIMENSIONS[r.resolution]?.[ratio];
+  if (estimate) {
+    // Pro Fast's official dimensions differ from 2.x. Reserve the largest
+    // supported ratio area; settle using the actual delivered media metadata.
+    let area=dims?.[0]*dims?.[1];
+    if(r.model==='seedance_pro_fast') area=r.resolution==='720p'?1280*736:1920*1088;
+    if (!Number.isFinite(area)) throw Error('Unsupported official video dimensions');
+    outputs=Array.from({length:r.n},()=>({width:area,height:1,fps:24,duration:r.seconds}));
+  }
+  if (!Array.isArray(outputs) || !outputs.length || outputs.length>r.n) throw Error('Invalid delivered videos');
+  for (const out of outputs) {
+    const area=out.width*out.height;
+    if (!Number.isFinite(area) || area<1 || area>128000000 || !Number.isFinite(out.fps) || out.fps<=0 || out.fps>60 ||
+        !Number.isFinite(out.duration) || out.duration<=0 || out.duration>r.seconds+1) throw Error('Invalid video metadata');
+    if (r.model==='happyhorse_1.1' || r.model==='wan_3.0') {
+      facts.video_seconds+=out.duration+(r.model==='wan_3.0'?inputSeconds:0);
+      continue;
+    }
+    let tokens=(inputSeconds+out.duration)*area*out.fps/1024;
+    if (r.reference_video && r.model.startsWith('seedance_2.')) {
+      if (!dims) throw Error('Unsupported minimum-token dimensions');
+      // Equivalent to the published integer-duration minimum table. Its
+      // entries round to the nearest token; do not round normal usage early.
+      const minimum=Math.round(Math.ceil(r.seconds*5/3)*dims[0]*dims[1]*24/1024);
+      tokens=Math.max(tokens,minimum);
+    }
+    facts.video_tokens+=tokens;
+  }
+  if (facts.video_tokens>1000000000 || facts.video_seconds>3600) throw Error('Official billing usage exceeds bounds');
+  return facts;
+}
+
+// Opt-in wrapper. Legacy task states keep their frozen credit/seconds facts.
+const officialSchema={
+  credits:meta.usageSchema.credits,
+  video_tokens:{type:'number',unit:'token',description:{en:'Video generation token unit price',zh:'视频生成 token 单价'}},
+  video_seconds:{type:'number',unit:'second',description:{en:'Video generation unit price',zh:'视频生成单价'}},
+  image_count:{type:'number',unit:'count',description:{en:'Image generation unit price',zh:'图片生成单价'}},
+  large_image_count:{type:'number',unit:'count',description:{en:'Large image generation unit price',zh:'大尺寸图片生成单价'}},
+  input_images:{type:'number',unit:'count',description:{en:'Reference image unit price',zh:'参考图片单价'}},
+  reference_video:{type:'boolean',description:{en:'Includes reference video',zh:'包含参考视频'}},
+  resolution:meta.usageSchema.resolution,
+};
+const officialExample={label:'720p · 5s',facts:{credits:100,video_tokens:108000,video_seconds:0,image_count:0,large_image_count:0,input_images:0,reference_video:false,resolution:'720p'}};
+if (!ALL_OFFICIAL) {
+  const models=SEEDANCE_26_MODELS.filter(model=>CREDIT_MODELS.includes(model));
+  meta.usageProfiles=[...(meta.usageProfiles||[]),{models,schema:officialSchema,examples:[officialExample]}];
+} else {
+  meta.usageSchema=officialSchema;
+  meta.usageExamples=[officialExample];
+  if(imageModels.length) meta.usageProfiles=[{models:imageModels,schema:{...officialSchema,
+  resolution:{enum:['1k','1.5k','2k','4k'],description:{en:'Output image resolution',zh:'输出图片分辨率'}}},
+  examples:[{label:'2K · 1 image',facts:{...officialExample.facts,credits:1,video_tokens:0,image_count:1,large_image_count:1,resolution:'2k'}}]}];
+}
+
+function usesOfficialFormula(ctx) {
+  return ALL_OFFICIAL || SEEDANCE_26_MODELS.includes(ctx.upstreamModel || ctx.model);
+}
+
+export function extractUsage(ctx) {
+  if (!usesOfficialFormula(ctx)) return legacy_extractUsage(ctx);
+  if (ctx.usagePurpose==='billing_ratios') throw Error('Configure a video token billing expression for this model');
+  const request=creditOutbound(ctx);
+  return {...officialUsage(officialRequest(request)),credits:reservation(ctx,request).reserved_credits};
+}
+export function buildSubmitRequest(ctx) {
+  const result=legacy_buildSubmitRequest(ctx);
+  if (!usesOfficialFormula(ctx)) return result;
+  officialRequest(creditOutbound(ctx));
+  const billing=JSON.parse(result.headers['X-Dreamina-Billing']);
+  billing.pricing_policy=OFFICIAL_POLICY;
+  result.headers['X-Dreamina-Billing']=JSON.stringify(billing);
+  return result;
+}
+export function parseSubmitResponse(ctx,response) {
+  if (!usesOfficialFormula(ctx)) return legacy_parseSubmitResponse(ctx,response);
+  const body=receiptBody(response.body,response);
+  if(body?.billing?.pricing_policy!==OFFICIAL_POLICY) throw Error('Bridge does not support the configured official pricing policy');
+  const result=legacy_parseSubmitResponse(ctx,response);
+  result.state.officialRequest=officialRequest(creditOutbound(ctx));
+  return result;
+}
+function officialCompletion(ctx,result,body) {
+  const state=result.plugin_state||result.state||ctx.state;
+  if (!state?.officialRequest) return legacy_extractUsageOnComplete(ctx,result,body);
+  const receipt=body.billing||state.billingReceipt;
+  if(receipt?.pricing_policy!==OFFICIAL_POLICY || !object(receipt.official_usage)) throw Error('Official usage receipt is unavailable');
+  const usage=receipt.official_usage;
+  const r=state.officialRequest;
+  const delivered=deliveredCount(body);
+  if(usage.resolution!==r.resolution || usage.reference_video!==r.reference_video ||
+     usage.input_images!==(r.model==='seedream_5.0_pro'?Math.max(r.input_images-1,0):r.input_images) ||
+     Object.keys(usage).length!==7 || ['video_tokens','video_seconds','image_count','large_image_count','input_images'].some(k=>
+       typeof usage[k]!=='number' || !Number.isFinite(usage[k]) || usage[k]<0) ||
+     usage.video_tokens>1000000000 || usage.video_seconds>3600 ||
+     !Number.isInteger(usage.image_count) || !Number.isInteger(usage.large_image_count) ||
+     usage.large_image_count>usage.image_count || usage.image_count!==(r.kind==='image'?delivered:0) ||
+     (r.kind==='image' && (usage.video_tokens!==0 || usage.video_seconds!==0)) ||
+     (r.kind==='video' && (usage.image_count!==0 || usage.large_image_count!==0 ||
+       (['happyhorse_1.1','wan_3.0'].includes(r.model)?usage.video_tokens!==0||usage.video_seconds<=0:usage.video_tokens<=0||usage.video_seconds!==0)))) {
+    throw Error('Official usage receipt does not match the original task');
+  }
+  const legacy=legacy_extractUsageOnComplete({...ctx,state},result,body);
+  return {...usage,credits:legacy.credits};
+}
+export function parseTaskResult(ctx,body,response) {
+  const result=legacy_parseTaskResult(ctx,body,response);
+  if(result.status==='SUCCESS' && ctx.state?.officialRequest) {
+    try { officialCompletion(ctx,result,receiptBody(body,response)); }
+    catch(error) {return {status:'UNKNOWN',reason:error.message};}
+  }
+  return result;
+}
+export function extractUsageOnComplete(ctx,result,body) {
+  if(result.status!=='SUCCESS' || body?.status!=='completed') return {};
+  return officialCompletion(ctx,result,body);
 }

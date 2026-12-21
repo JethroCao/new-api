@@ -1,5 +1,5 @@
 // Appended to the shared, self-contained protocol by build-credit-plugin.mjs.
-meta.version='1.9.0';
+meta.version='1.9.1';
 meta.models=videoModelNames(CREDIT_MODELS).concat(CREDIT_MODELS.includes('seedance_2.5')?['dreamina-video']:[]);
 meta.usageSchema={
  credits:{type:'number',unit:'credit',description:{en:'Dreamina credit unit price',zh:'即梦积分单价'}},
@@ -101,8 +101,9 @@ const CREDIT_RATES = {
  'seedance_2.5': {'480p':[12,9], '720p':[20,13], '1080p':[64,64]},
  'seedance_2.5_flash': {'480p':[7,7], '720p':[19,7]},
  'seedance_2.5_draft': {'480p':[9,9]},
- 'seedance_2.6': {'720p':[37,37], '1080p':[91,91], '4k':[145,145]},
- 'seedance_2.6_flash': {'720p':[14,14], '1080p':[25,25]},
+ // Team Canvas quotes, 2026-12-19. Only the bridge reservation uses these.
+ 'seedance_2.6': {'720p':[26,20], '1080p':[64,64], '4k':[99,99]},
+ 'seedance_2.6_flash': {'720p':[4,4], '1080p':[18,18]},
  'seedance_2.0_vip': {'720p':[14,14], '1080p':[33,33], '4k':[80,80]},
  'seedance_2.0_fast_vip': {'720p':[6,6]},
  'seedance_2.0_mini': {'720p':[6,6]},
@@ -112,6 +113,7 @@ const CREDIT_RATES = {
 };
 // The official limit applies to the sum, not each reference separately.
 const REFERENCE_VIDEO_SECONDS = {
+ 'seedance_2.6':30.2, 'seedance_2.6_flash':30.2,
  'seedance_2.5':30.2, 'seedance_2.5_draft':30.2, 'seedance_2.5_flash':30.2,
  'seedance_2.0_vip':15.4, 'seedance_2.0_fast_vip':15.4,
  'seedance_2.0_mini':15.4, 'wan_3.0':15,

@@ -5,6 +5,9 @@ import {OFFICIAL_MODELS,OFFICIAL_POLICY} from './official-usage.js';
 // https://docs.volcengine.com/docs/ark/model-pricing?lang=zh
 // https://help.aliyun.com/zh/model-studio/model-pricing
 const tokenRates={
+  // Seedance 2.6 and Flash, checked against Ark model pricing 2026-12-19.
+  'seedance_2.6':{'720p':[70,42],'1080p':[77,46],'4k':[31,19]},
+  'seedance_2.6_flash':{'720p':[28,17],'1080p':[25,15]},
   'seedance_2.5':{'480p':[70,42],'720p':[70,42],'1080p':[77,46]},
   'seedance_2.5_draft':{'480p':[70,42]},
   'seedance_2.5_flash':{'480p':[46,28],'720p':[46,28]},

@@ -27,18 +27,26 @@ import (
 func TestOfficialSixfoldPricingWithStockRuntime(t *testing.T) {
 	dir := t.TempDir()
 	config, artifact := filepath.Join(dir, "reservations.json"), filepath.Join(dir, "plugin.js")
-	require.NoError(t, os.WriteFile(config, []byte(`{"models":["seedance_2.5","seedance_2.5_flash","seedance_2.0_mini","wan_3.0","seedream_4.0","seedream_4.5","seedream_5.0_lite","seedream_5.0_pro","seedream_5.5"],"officialFormula":true}`), 0600))
+	require.NoError(t, os.WriteFile(config, []byte(`{"models":["seedance_2.6","seedance_2.6_flash","seedance_2.5","seedance_2.5_flash","seedance_2.0_mini","wan_3.0","seedream_4.0","seedream_4.5","seedream_5.0_lite","seedream_5.0_pro","seedream_5.5"],"officialFormula":true}`), 0600))
 	output, err := exec.Command("node", "build-credit-plugin.mjs", config, artifact).CombinedOutput()
 	require.NoError(t, err, string(output))
 	source, err := os.ReadFile(artifact)
 	require.NoError(t, err)
 	plugin, err := runtime.CompilePlugin(string(source), runtime.Options{})
 	require.NoError(t, err)
-	assert.Equal(t, "1.9.0", plugin.Meta.Version)
+	assert.Equal(t, "1.9.1", plugin.Meta.Version)
 	output, err = exec.Command("node", "--input-type=module", "-e", `import {buildOfficialPricing} from './official-pricing.mjs';process.stdout.write(JSON.stringify(buildOfficialPricing()))`).CombinedOutput()
 	require.NoError(t, err, string(output))
 	var plan struct{ Expressions map[string]string }
 	require.NoError(t, common.Unmarshal(output, &plan))
+	release, err := os.ReadFile("dist/dreamina-cli.js")
+	require.NoError(t, err)
+	live, err := runtime.CompilePlugin(string(release), runtime.Options{})
+	require.NoError(t, err)
+	for _, name := range []string{"seedance_2.6", "seedance_2.6_flash"} {
+		schema, _ := live.Meta.UsageForModel(name)
+		require.NoError(t, billing_setting.SmokeTestTaskExpr(plan.Expressions[name], schema))
+	}
 	for name, expression := range plan.Expressions {
 		schema, _ := plugin.Meta.UsageForModel(name)
 		// Other models have the same default video schema in this test bundle.
@@ -50,6 +58,10 @@ func TestOfficialSixfoldPricingWithStockRuntime(t *testing.T) {
 		video                                  bool
 		want                                   float64
 	}{
+		{"seedance_2.6", 108000, 0, 0, 0, 0, false, 4.536},
+		{"seedance_2.6", 194400, 0, 0, 0, 0, true, 4.89888},
+		{"seedance_2.6_flash", 108000, 0, 0, 0, 0, false, 1.8144},
+		{"seedance_2.6_flash", 194400, 0, 0, 0, 0, true, 1.98288},
 		{"seedance_2.5", 108000, 0, 0, 0, 0, false, 4.536},
 		{"seedance_2.5", 194400, 0, 0, 0, 0, true, 4.89888},
 		{"seedance_2.5_flash", 108000, 0, 0, 0, 0, false, 2.9808},
