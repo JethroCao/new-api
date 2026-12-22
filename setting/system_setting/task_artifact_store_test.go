@@ -54,7 +54,7 @@ func TestValidateTaskArtifactStoreConfig(t *testing.T) {
 	}
 }
 
-func TestLoadTaskArtifactStoreConfigFallsBackToUpstream(t *testing.T) {
+func TestLoadTaskArtifactStoreConfigKeepsConfiguredS3Mode(t *testing.T) {
 	t.Setenv(TaskArtifactStoreModeEnv, "filesystem")
 	t.Setenv(TaskArtifactStoreS3PresignTTLEnv, "900")
 	config := LoadTaskArtifactStoreConfig()
@@ -70,7 +70,38 @@ func TestLoadTaskArtifactStoreConfigFallsBackToUpstream(t *testing.T) {
 	t.Setenv(TaskArtifactStoreS3PresignTTLEnv, "600")
 	config = LoadTaskArtifactStoreConfig()
 
-	assert.Equal(t, TaskArtifactStoreModeUpstream, config.Mode)
+	assert.Equal(t, TaskArtifactStoreModeS3, config.Mode)
 	assert.Equal(t, "https://objects.example.com", config.S3Endpoint)
 	assert.Equal(t, 600, config.S3PresignTTLSeconds)
+}
+
+func TestValidateVolcengineAssetConfig(t *testing.T) {
+	valid := VolcengineAssetConfig{
+		AccessKey:   "access-key",
+		SecretKey:   "secret-key",
+		Endpoint:    DefaultVolcengineAssetEndpoint,
+		Region:      DefaultVolcengineAssetRegion,
+		Service:     DefaultVolcengineAssetService,
+		ProjectName: DefaultVolcengineAssetProject,
+		GroupID:     "group-1",
+	}
+	require.NoError(t, ValidateVolcengineAssetConfig(valid))
+
+	tests := []struct {
+		name   string
+		mutate func(*VolcengineAssetConfig)
+		match  string
+	}{
+		{name: "missing access key", mutate: func(config *VolcengineAssetConfig) { config.AccessKey = "" }, match: "Access Key"},
+		{name: "missing group", mutate: func(config *VolcengineAssetConfig) { config.GroupID = "" }, match: "group ID"},
+		{name: "endpoint query", mutate: func(config *VolcengineAssetConfig) { config.Endpoint += "?token=secret" }, match: "query"},
+		{name: "credential control", mutate: func(config *VolcengineAssetConfig) { config.SecretKey = "secret\nkey" }, match: "secret key"},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			config := valid
+			testCase.mutate(&config)
+			assert.ErrorContains(t, ValidateVolcengineAssetConfig(config), testCase.match)
+		})
+	}
 }
