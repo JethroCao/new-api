@@ -335,18 +335,9 @@ func TaskArtifactContent(c *gin.Context) {
 		writeTaskArtifactError(c, http.StatusConflict, "artifact_not_ready", "Task artifacts are not ready")
 		return
 	}
-	artifactStore := service.GetTaskArtifactStore()
-	artifact := relaychannel.TaskArtifact{Key: artifactKey}
 	if !taskHasPluginExecution(task) {
 		if artifactKey != "video" || !legacyVideoAvailable(task) {
 			writeTaskArtifactError(c, http.StatusNotFound, "artifact_not_found", "Task or artifact not found")
-			return
-		}
-		if ref, resolveErr := artifactStore.Resolve(task, artifactKey); resolveErr == nil && ref != nil {
-			if serveErr := artifactStore.Serve(c, task, ref); serveErr != nil {
-				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Failed to serve stored artifact %s for task %s: %v", artifactKey, task.TaskID, serveErr))
-				writeTaskArtifactError(c, http.StatusBadGateway, "artifact_storage_error", "Artifact storage failed")
-			}
 			return
 		}
 		descriptor := &relaychannel.TaskContentRequest{
@@ -354,7 +345,7 @@ func TaskArtifactContent(c *gin.Context) {
 			Method:         c.Request.Method,
 			Credentialless: true,
 		}
-		if err := proxyTaskMediaWithStore(c, task, descriptor, artifactStore, artifact); err != nil {
+		if err := proxyTaskMedia(c, task, descriptor); err != nil {
 			writeTaskMediaProxyError(c, err)
 		}
 		return
@@ -365,9 +356,8 @@ func TaskArtifactContent(c *gin.Context) {
 		return
 	}
 	found := false
-	for _, candidate := range artifacts {
-		if candidate.Key == artifactKey {
-			artifact = candidate
+	for _, artifact := range artifacts {
+		if artifact.Key == artifactKey {
 			found = true
 			break
 		}
@@ -376,13 +366,12 @@ func TaskArtifactContent(c *gin.Context) {
 		writeTaskArtifactError(c, http.StatusNotFound, "artifact_not_found", "Task or artifact not found")
 		return
 	}
+	artifactStore := service.GetTaskArtifactStore()
 	if ref, resolveErr := artifactStore.Resolve(task, artifactKey); resolveErr == nil && ref != nil {
-		if serveErr := artifactStore.Serve(c, task, ref); serveErr != nil {
-			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Failed to serve stored artifact %s for task %s: %v", artifactKey, task.TaskID, serveErr))
-			writeTaskArtifactError(c, http.StatusBadGateway, "artifact_storage_error", "Artifact storage failed")
-		}
+		_ = artifactStore.Serve(c, task, ref)
 		return
 	}
+
 	adaptor, err := initTaskArtifactAdaptor(task)
 	if err != nil {
 		writeTaskArtifactProjectionError(c, err)
@@ -405,7 +394,7 @@ func TaskArtifactContent(c *gin.Context) {
 		writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_plugin_error", "Artifact content plugin failed")
 		return
 	}
-	if err := proxyTaskMediaWithStore(c, task, descriptor, artifactStore, artifact); err != nil {
+	if err := proxyTaskMedia(c, task, descriptor); err != nil {
 		writeTaskMediaProxyError(c, err)
 	}
 }

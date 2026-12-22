@@ -23,9 +23,9 @@ const (
 
 // VolcenginePrivateAsset tracks the local ownership of a Volcano Ark asset.
 // SourceMode and SourceRef preserve the internal source abstraction. Empty
-// SourceMode on an older row means URL. SourceURL is retained for operational
-// diagnosis and is never serialized because it may contain access-bearing
-// query parameters.
+// SourceMode on an older row means URL. SourceURL is retained in sanitized form
+// (query parameters stripped, cleared upon deletion) for operational diagnosis
+// and is never serialized.
 type VolcenginePrivateAsset struct {
 	ID           int64                            `json:"id" gorm:"primaryKey"`
 	ChannelID    int                              `json:"channel_id" gorm:"index;not null"`

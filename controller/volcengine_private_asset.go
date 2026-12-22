@@ -16,12 +16,12 @@ func volcenginePrivateAssetChannel(c *gin.Context) (int, bool) {
 		common.ApiErrorT(c, "Channel does not exist")
 		return 0, false
 	}
-	channel, err := model.GetChannelById(channelID, true)
+	channel, err := model.GetChannelById(channelID, false)
 	if err != nil {
 		common.ApiErrorT(c, "Channel does not exist")
 		return 0, false
 	}
-	if channel.Type != constant.ChannelTypeVolcEngine {
+	if channel.Type != constant.ChannelTypeVolcEngine && channel.Type != constant.ChannelTypeDoubaoVideo {
 		common.ApiErrorT(c, "This channel does not support Volcengine private assets")
 		return 0, false
 	}

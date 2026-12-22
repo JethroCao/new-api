@@ -53,7 +53,7 @@ func TestPluginLoginRoutesUseExpectedPermissions(t *testing.T) {
 func TestVolcenginePrivateAssetRoutesUseExpectedPermissions(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodPost, "/:id/volcengine/assets", authz.ChannelOperate, controller.CreateVolcenginePrivateAsset)
 	assertChannelRoutePermission(t, http.MethodGet, "/:id/volcengine/assets/:asset_id", authz.ChannelRead, controller.GetVolcenginePrivateAsset)
-	assertChannelRoutePermission(t, http.MethodDelete, "/:id/volcengine/assets/:asset_id", authz.ChannelSensitiveWrite, controller.DeleteVolcenginePrivateAsset)
+	assertChannelRoutePermission(t, http.MethodDelete, "/:id/volcengine/assets/:asset_id", authz.ChannelOperate, controller.DeleteVolcenginePrivateAsset)
 }
 
 func TestChannelStatusRoutesRegisterWithoutConflict(t *testing.T) {
