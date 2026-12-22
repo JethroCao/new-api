@@ -86,7 +86,9 @@ test('OSS cleanup leaves durable links and legacy GET HEAD Range downloads work 
  const remoteURL='http://127.0.0.1:'+remote.address().port+'/video?signature=local-only';
  bridge.oss={upload:async(f,path,d,k)=>({bucket:d.bucket,region:d.region,key:k,size:f.size,sha256:f.sha256}),sign:async()=>remoteURL};
  await bridge.uploadOutputs(j);const originalURL=j.outputStorage.urls[0],expiration=j.outputStorage.urlExpiresAt;
- t.mock.timers.enable({apis:['Date'],now:Date.now()+28801000});
+ t.mock.timers.enable({apis:['Date'],now:(j.completed_at+14400)*1000-1});
+ await bridge.cleanupMedia();assert.equal((await stat(join(dir,j.files[0].filename))).size,video.length);
+ t.mock.timers.tick(1);
  await bridge.cleanupMedia();await assert.rejects(stat(join(dir,j.files[0].filename)),{code:'ENOENT'});
  const server=createServer(bridge);await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));
  const base='http://127.0.0.1:'+server.address().port+'/v1/jobs/'+id,headers={Authorization:'Bearer '+token};
