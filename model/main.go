@@ -378,6 +378,7 @@ func migrateDB() error {
 		&AuthzRole{},
 		&UserAccessToken{},
 		&VolcengineTTSVoice{},
+		&VolcenginePrivateAsset{},
 	)
 	if err != nil {
 		return err

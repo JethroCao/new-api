@@ -50,6 +50,12 @@ func TestPluginLoginRoutesUseExpectedPermissions(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodGet, "/:id/plugin_credentials", authz.ChannelRead, controller.GetPluginCredentials)
 }
 
+func TestVolcenginePrivateAssetRoutesUseExpectedPermissions(t *testing.T) {
+	assertChannelRoutePermission(t, http.MethodPost, "/:id/volcengine/assets", authz.ChannelOperate, controller.CreateVolcenginePrivateAsset)
+	assertChannelRoutePermission(t, http.MethodGet, "/:id/volcengine/assets/:asset_id", authz.ChannelRead, controller.GetVolcenginePrivateAsset)
+	assertChannelRoutePermission(t, http.MethodDelete, "/:id/volcengine/assets/:asset_id", authz.ChannelSensitiveWrite, controller.DeleteVolcenginePrivateAsset)
+}
+
 func TestChannelStatusRoutesRegisterWithoutConflict(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()

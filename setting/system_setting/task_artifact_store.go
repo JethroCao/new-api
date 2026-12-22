@@ -36,8 +36,8 @@ var (
 	taskArtifactStoreRegionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
-// TaskArtifactStoreConfig reserves the configuration contract for a future S3
-// implementation. The current release always falls back to upstream proxying.
+// TaskArtifactStoreConfig describes the optional object storage backend used
+// for generated task artifacts. S3-compatible endpoints include Volcano TOS.
 type TaskArtifactStoreConfig struct {
 	Mode                string
 	S3Endpoint          string
@@ -50,7 +50,6 @@ type TaskArtifactStoreConfig struct {
 }
 
 // LoadTaskArtifactStoreConfig reads and validates startup-only configuration.
-// S3 mode is deliberately disabled until a storage implementation is shipped.
 func LoadTaskArtifactStoreConfig() TaskArtifactStoreConfig {
 	config := TaskArtifactStoreConfig{
 		Mode:                common.GetEnvOrDefaultString(TaskArtifactStoreModeEnv, TaskArtifactStoreModeUpstream),
@@ -66,10 +65,6 @@ func LoadTaskArtifactStoreConfig() TaskArtifactStoreConfig {
 		common.SysError(common.LogText("invalid task artifact store configuration: %s; using upstream mode", err.Error()))
 		config.Mode = TaskArtifactStoreModeUpstream
 		return config
-	}
-	if config.Mode == TaskArtifactStoreModeS3 {
-		common.SysError(common.LogText("task artifact S3 storage is not implemented; using upstream mode"))
-		config.Mode = TaskArtifactStoreModeUpstream
 	}
 	return config
 }

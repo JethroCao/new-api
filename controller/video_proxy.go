@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,31 +86,46 @@ func VideoProxy(c *gin.Context) {
 		return
 	}
 
-	var descriptor *relaychannel.TaskContentRequest
+	artifactStore := service.GetTaskArtifactStore()
+	artifact := relaychannel.TaskArtifact{Key: "video", Type: "video"}
+	artifactAvailable := !taskHasPluginExecution(task)
 	if taskHasPluginExecution(task) {
 		artifacts, projectionErr := projectTaskArtifacts(task)
 		if projectionErr == nil {
-			for _, artifact := range artifacts {
-				if artifact.Type != "video" {
-					continue
+			for _, candidate := range artifacts {
+				if candidate.Type == "video" {
+					artifact = candidate
+					artifactAvailable = true
+					break
 				}
-				adaptor, adaptorErr := initTaskArtifactAdaptor(task)
-				if adaptorErr == nil {
-					if provider, ok := adaptor.(relaychannel.TaskContentRequestProvider); ok {
-						descriptor, adaptorErr = provider.BuildContentRequest(c.Request.Context(), task, artifact.Key, relaychannel.TaskArtifactClientRequest{
-							Method:  c.Request.Method,
-							Headers: taskArtifactClientHeaders(c.Request.Header),
-						})
-					}
-				}
-				if adaptorErr != nil {
-					logger.LogWarn(c.Request.Context(), common.LogText("Failed to resolve plugin video content for task %s: %v", taskID, adaptorErr))
-					descriptor = nil
-				}
-				break
 			}
 		} else {
 			logger.LogWarn(c.Request.Context(), common.LogText("Failed to project plugin video for task %s", taskID))
+		}
+	}
+	if artifactAvailable {
+		if ref, resolveErr := artifactStore.Resolve(task, artifact.Key); resolveErr == nil && ref != nil {
+			if serveErr := artifactStore.Serve(c, task, ref); serveErr != nil {
+				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Failed to serve stored artifact %s for task %s: %v", artifact.Key, task.TaskID, serveErr))
+				writeTaskArtifactError(c, http.StatusBadGateway, "artifact_storage_error", "Artifact storage failed")
+			}
+			return
+		}
+	}
+	var descriptor *relaychannel.TaskContentRequest
+	if taskHasPluginExecution(task) && artifactAvailable {
+		adaptor, adaptorErr := initTaskArtifactAdaptor(task)
+		if adaptorErr == nil {
+			if provider, ok := adaptor.(relaychannel.TaskContentRequestProvider); ok {
+				descriptor, adaptorErr = provider.BuildContentRequest(c.Request.Context(), task, artifact.Key, relaychannel.TaskArtifactClientRequest{
+					Method:  c.Request.Method,
+					Headers: taskArtifactClientHeaders(c.Request.Header),
+				})
+			}
+		}
+		if adaptorErr != nil {
+			logger.LogWarn(c.Request.Context(), common.LogText("Failed to resolve plugin video content for task %s: %v", taskID, adaptorErr))
+			descriptor = nil
 		}
 	}
 	if descriptor == nil {
@@ -127,12 +143,19 @@ func VideoProxy(c *gin.Context) {
 			Credentialless: true,
 		}
 	}
-	if err := proxyTaskMedia(c, task, descriptor); err != nil {
+	if !artifactAvailable {
+		artifact = relaychannel.TaskArtifact{}
+	}
+	if err := proxyTaskMediaWithStore(c, task, descriptor, artifactStore, artifact); err != nil {
 		writeTaskMediaProxyError(c, err)
 	}
 }
 
 func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.TaskContentRequest) error {
+	return proxyTaskMediaWithStore(c, task, descriptor, nil, relaychannel.TaskArtifact{})
+}
+
+func proxyTaskMediaWithStore(c *gin.Context, task *model.Task, descriptor *relaychannel.TaskContentRequest, artifactStore service.TaskArtifactStore, artifact relaychannel.TaskArtifact) error {
 	if descriptor == nil {
 		return &taskMediaProxyError{
 			status: http.StatusInternalServerError, code: "artifact_plugin_error",
@@ -314,8 +337,43 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 		if c.Request.Method == http.MethodHead || resp.StatusCode == http.StatusNotModified {
 			return nil
 		}
-		if _, err := io.Copy(c.Writer, resp.Body); err != nil {
+		var cacheFile *os.File
+		var cachePath string
+		if shouldCacheTaskArtifact(c, descriptor, resp.StatusCode, artifactStore, artifact) {
+			cacheFile, err = os.CreateTemp("", "new-api-task-artifact-cache-*")
+			if err != nil {
+				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Failed to create task artifact cache for %s: %v", artifact.Key, err))
+			} else {
+				cachePath = cacheFile.Name()
+				defer os.Remove(cachePath)
+			}
+		}
+		body := io.Reader(resp.Body)
+		if cacheFile != nil {
+			body = io.TeeReader(resp.Body, cacheFile)
+		}
+		if _, err := io.Copy(c.Writer, body); err != nil {
 			logger.LogError(c.Request.Context(), common.LogText("Failed to stream task media: %v", err))
+			return nil
+		}
+		if cacheFile != nil {
+			if closeErr := cacheFile.Close(); closeErr != nil {
+				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Failed to close task artifact cache for %s: %v", artifact.Key, closeErr))
+				return nil
+			}
+			persistedFile, openErr := os.Open(cachePath)
+			if openErr != nil {
+				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Failed to reopen task artifact cache for %s: %v", artifact.Key, openErr))
+				return nil
+			}
+			cacheArtifact := artifact
+			if cacheArtifact.MimeType == "" {
+				cacheArtifact.MimeType = strings.TrimSpace(resp.Header.Get("Content-Type"))
+			}
+			if _, persistErr := artifactStore.Persist(c.Request.Context(), task, cacheArtifact, persistedFile); persistErr != nil {
+				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Failed to persist task artifact %s for task %s: %v", artifact.Key, task.TaskID, persistErr))
+			}
+			_ = persistedFile.Close()
 		}
 		return nil
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -343,6 +401,13 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 			message: fmt.Sprintf("Artifact upstream returned status %d", resp.StatusCode),
 		}
 	}
+}
+
+func shouldCacheTaskArtifact(c *gin.Context, descriptor *relaychannel.TaskContentRequest, status int, artifactStore service.TaskArtifactStore, artifact relaychannel.TaskArtifact) bool {
+	return c != nil && descriptor != nil && artifactStore != nil && artifactStore.Enabled() &&
+		artifact.Key != "" && c.Request.Method == http.MethodGet &&
+		strings.TrimSpace(c.GetHeader("Range")) == "" && len(descriptor.ContentPath) == 0 &&
+		status == http.StatusOK
 }
 
 type taskMediaHTTPResult struct {
