@@ -371,7 +371,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{[]string{pro15}, []string{"480p", "720p", "1080p"}, []string{"generate_audio", "resolution", "tokens"}},
 		{[]string{v20}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{fast20, mini20}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
-		{[]string{v25, v25Overseas}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v25, v25Overseas}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{v26Overseas}, []string{"720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{v26FlashOverseas}, []string{"720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{v25FlashOverseas}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
@@ -432,7 +432,8 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{"mini rejects 1080p", mini20, map[string]any{"metadata": map[string]any{"resolution": "1080p"}}, nil, mini20 + " resolution must be one of 480p, 720p"},
 		{"mini rejects a 1080p size", mini20, map[string]any{"size": "1920x1080"}, nil, mini20 + " resolution must be one of 480p, 720p"},
 		{"fast rejects 4k", fast20, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, fast20 + " resolution must be one of 480p, 720p"},
-		{"2.5 rejects 4k", v25, map[string]any{"metadata": map[string]any{"resolution": "4K"}}, nil, v25 + " resolution must be one of 480p, 720p, 1080p"},
+		{"2.5 flash rejects 1080p", v25FlashOverseas, map[string]any{"metadata": map[string]any{"resolution": "1080p"}}, nil, v25FlashOverseas + " resolution must be one of 480p, 720p"},
+		{"2.5 flash rejects 4k", v25FlashOverseas, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, v25FlashOverseas + " resolution must be one of 480p, 720p"},
 		{"2.6 rejects 480p", v26Overseas, map[string]any{"metadata": map[string]any{"resolution": "480p"}}, nil, v26Overseas + " resolution must be one of 720p, 1080p, 4k"},
 		{"2.6 flash rejects 480p", v26FlashOverseas, map[string]any{"metadata": map[string]any{"resolution": "480p"}}, nil, v26FlashOverseas + " resolution must be one of 720p, 1080p"},
 		{"2.6 flash rejects 4k", v26FlashOverseas, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, v26FlashOverseas + " resolution must be one of 720p, 1080p"},
@@ -543,7 +544,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 			want       map[string]any
 		}{
 			{mini20, "1080p", map[string]any{"tokens": float64(90000)}},
-			{v25, "4k", map[string]any{"tokens": float64(90000)}},
+			{v25, "4k", map[string]any{"tokens": float64(90000), "resolution": "4k"}},
 			{v20, "4k", map[string]any{"tokens": float64(90000), "resolution": "4k"}},
 		} {
 			queryContext := map[string]any{"model": tc.model, "upstreamModel": tc.model, "action": "text_to_video"}
