@@ -5,14 +5,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestChannelHasSensitiveChanges(t *testing.T) {
@@ -201,4 +205,74 @@ func TestChannelFieldsAreClassified(t *testing.T) {
 		assert.Truef(t, classified(name),
 			"channel field %q is not classified; add it to channelSensitiveFields, channelNonSensitiveFields, channelOperationalFields, or channelReadOnlyFields in channel_authz.go", name)
 	}
+}
+
+func TestVolcenginePrivateAssetChannelValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.VolcenginePrivateAsset{}))
+	previousDB := model.DB
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB = previousDB
+		_ = sqlDB.Close()
+	})
+
+	volcChannel := model.Channel{Type: constant.ChannelTypeVolcEngine, Name: "volc", Key: "secret-volc-key"}
+	doubaoChannel := model.Channel{Type: constant.ChannelTypeDoubaoVideo, Name: "doubao", Key: "secret-doubao-key"}
+	openaiChannel := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "openai", Key: "secret-openai-key"}
+	require.NoError(t, db.Create(&volcChannel).Error)
+	require.NoError(t, db.Create(&doubaoChannel).Error)
+	require.NoError(t, db.Create(&openaiChannel).Error)
+
+	for _, channel := range []model.Channel{volcChannel, doubaoChannel} {
+		require.NoError(t, db.Create(&model.VolcenginePrivateAsset{
+			ChannelID:   channel.Id,
+			AssetID:     "asset-deleted-" + channel.Name,
+			AssetType:   "Video",
+			ProjectName: "default",
+			GroupID:     "group-1",
+			Status:      model.VolcenginePrivateAssetStatusDeleted,
+			SourceURL:   "",
+			CreatedAt:   1,
+			UpdatedAt:   1,
+			DeletedAt:   2,
+		}).Error)
+	}
+
+	callGet := func(channelID, assetID string) (bool, string) {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/"+channelID+"/volcengine/assets/"+assetID, nil)
+		ctx.Params = gin.Params{{Key: "id", Value: channelID}, {Key: "asset_id", Value: assetID}}
+		GetVolcenginePrivateAsset(ctx)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var resp struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+		return resp.Success, resp.Message
+	}
+
+	ok, msg := callGet(strconv.Itoa(volcChannel.Id), "asset-deleted-volc")
+	assert.True(t, ok, msg)
+	ok, msg = callGet(strconv.Itoa(doubaoChannel.Id), "asset-deleted-doubao")
+	assert.True(t, ok, msg)
+
+	ok, msg = callGet(strconv.Itoa(openaiChannel.Id), "asset-deleted-volc")
+	assert.False(t, ok)
+	assert.Equal(t, "This channel does not support Volcengine private assets", msg)
+
+	ok, msg = callGet("999", "asset-deleted-volc")
+	assert.False(t, ok)
+	assert.Equal(t, "Channel does not exist", msg)
+
+	ok, msg = callGet(strconv.Itoa(doubaoChannel.Id), "")
+	assert.False(t, ok)
+	assert.Equal(t, "Invalid asset ID", msg)
 }

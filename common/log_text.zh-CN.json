@@ -787,7 +787,6 @@
   "task alias mapping cycle dropped: channel=%d key=%q": "渠道的模型映射成环，这个任务模型别名已忽略: channel=%d key=%q",
   "task alias view: channel %d model_mapping: %s": "解析渠道 %d 的 model_mapping 失败，任务模型别名未包含该渠道: %s",
   "task artifact S3 storage is not implemented; using upstream mode": "任务制品 S3 存储尚未实现，改用 upstream 模式",
-  "failed to initialize task artifact S3 storage: %s; using upstream proxying": "初始化任务制品 S3 存储失败: %s，改用上游代理",
   "task billing other ratio key rejected: %s": "任务计费: 倍率键 %s 不能写入日志，已跳过",
   "task immediate usage settlement failed; retaining reserved quota: %v": "任务提交即完成，按用量结算失败，保留预扣额度: %v",
   "task model alias %q dropped: maps to multiple plugins %v": "任务模型别名 %q 对应多个插件 %v，已忽略",

@@ -19,7 +19,6 @@ import (
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
-	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,60 +62,6 @@ func allowPrivateTaskMediaTest(t *testing.T) {
 	system_setting.GetFetchSetting().AllowedPorts = []string{"1-65535"}
 	t.Cleanup(func() { *system_setting.GetFetchSetting() = originalFetchSetting })
 	service.InitHttpClient()
-}
-
-type recordingTaskArtifactStore struct {
-	content  []byte
-	artifact types.TaskArtifact
-}
-
-func (store *recordingTaskArtifactStore) Enabled() bool {
-	return true
-}
-
-func (store *recordingTaskArtifactStore) Resolve(*model.Task, string) (*service.StoredArtifactRef, error) {
-	return nil, nil
-}
-
-func (store *recordingTaskArtifactStore) Persist(_ context.Context, _ *model.Task, artifact types.TaskArtifact, content io.Reader) (*service.StoredArtifactRef, error) {
-	var err error
-	store.content, err = io.ReadAll(content)
-	store.artifact = artifact
-	if err != nil {
-		return nil, err
-	}
-	return &service.StoredArtifactRef{Backend: "test", MimeType: artifact.MimeType, Size: int64(len(store.content))}, nil
-}
-
-func (store *recordingTaskArtifactStore) Serve(*gin.Context, *model.Task, *service.StoredArtifactRef) error {
-	return nil
-}
-
-func TestProxyTaskMediaCachesCompleteArtifactInEnabledStore(t *testing.T) {
-	task := setupGenericTaskTest(t)
-	allowPrivateTaskMediaTest(t)
-	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		assert.Equal(t, http.MethodGet, request.Method)
-		writer.Header().Set("Content-Type", "video/mp4")
-		_, _ = writer.Write([]byte("artifact-bytes"))
-	}))
-	defer upstream.Close()
-
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodGet, "/content", nil)
-	store := &recordingTaskArtifactStore{}
-	err := proxyTaskMediaWithStore(c, task, &relaychannel.TaskContentRequest{URL: upstream.URL}, store, relaychannel.TaskArtifact{
-		Key:  "video",
-		Type: "video",
-	})
-
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.Equal(t, "artifact-bytes", recorder.Body.String())
-	assert.Equal(t, "artifact-bytes", string(store.content))
-	assert.Equal(t, "video", store.artifact.Key)
-	assert.Equal(t, "video/mp4", store.artifact.MimeType)
 }
 
 func TestGetTaskDoesNotProjectArtifacts(t *testing.T) {

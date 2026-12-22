@@ -81,6 +81,9 @@ func ValidateVolcengineAssetConfig(config VolcengineAssetConfig) error {
 	if err := validateVolcengineAssetText("service", config.Service, 64); err != nil {
 		return err
 	}
+	if config.Endpoint != strings.TrimSpace(config.Endpoint) {
+		return errors.New("Volcengine asset endpoint must not contain surrounding whitespace")
+	}
 	parsed, err := url.Parse(config.Endpoint)
 	if err != nil || parsed == nil || parsed.Host == "" || parsed.User != nil || parsed.Opaque != "" {
 		return errors.New("Volcengine asset endpoint must be an absolute URL without userinfo")
