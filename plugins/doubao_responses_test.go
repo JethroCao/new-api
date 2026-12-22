@@ -371,7 +371,9 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{[]string{pro15}, []string{"480p", "720p", "1080p"}, []string{"generate_audio", "resolution", "tokens"}},
 		{[]string{v20}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{fast20, mini20}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
-		{[]string{v25, v25Overseas, v26Overseas, v26FlashOverseas}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v25, v25Overseas}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v26Overseas}, []string{"720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v26FlashOverseas}, []string{"720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{v25FlashOverseas}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
 	}
 	profiled := make([]string, 0, len(plugin.Meta.Models))
@@ -431,6 +433,9 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{"mini rejects a 1080p size", mini20, map[string]any{"size": "1920x1080"}, nil, mini20 + " resolution must be one of 480p, 720p"},
 		{"fast rejects 4k", fast20, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, fast20 + " resolution must be one of 480p, 720p"},
 		{"2.5 rejects 4k", v25, map[string]any{"metadata": map[string]any{"resolution": "4K"}}, nil, v25 + " resolution must be one of 480p, 720p, 1080p"},
+		{"2.6 rejects 480p", v26Overseas, map[string]any{"metadata": map[string]any{"resolution": "480p"}}, nil, v26Overseas + " resolution must be one of 720p, 1080p, 4k"},
+		{"2.6 flash rejects 480p", v26FlashOverseas, map[string]any{"metadata": map[string]any{"resolution": "480p"}}, nil, v26FlashOverseas + " resolution must be one of 720p, 1080p"},
+		{"2.6 flash rejects 4k", v26FlashOverseas, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, v26FlashOverseas + " resolution must be one of 720p, 1080p"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := map[string]any{"model": tc.model, "prompt": "a cat", "seconds": float64(5)}
