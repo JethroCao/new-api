@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -224,12 +225,30 @@ func TestVolcenginePrivateAssetChannelValidation(t *testing.T) {
 
 	volcChannel := model.Channel{Type: constant.ChannelTypeVolcEngine, Name: "volc", Key: "secret-volc-key"}
 	doubaoChannel := model.Channel{Type: constant.ChannelTypeDoubaoVideo, Name: "doubao", Key: "secret-doubao-key"}
+	doubaoPluginChannel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "doubao-plugin", Key: "secret-plugin-key"}
+	doubaoPluginChannel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "doubao"})
+	doubaoExtendPluginChannel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "doubao-extend", Key: "secret-extend-key"}
+	doubaoExtendPluginChannel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "kling", TaskExtendPluginKeys: []string{"doubao"}})
+	otherPluginChannel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "kling-plugin", Key: "secret-kling-key"}
+	otherPluginChannel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "kling"})
+	unboundPluginChannel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "unbound-plugin", Key: "secret-unbound-key"}
+	newAPIDoubaoChannel := model.Channel{Type: constant.ChannelTypeNewAPI, Name: "newapi-doubao", Key: "secret-newapi-key"}
+	newAPIDoubaoChannel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "doubao"})
 	openaiChannel := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "openai", Key: "secret-openai-key"}
-	require.NoError(t, db.Create(&volcChannel).Error)
-	require.NoError(t, db.Create(&doubaoChannel).Error)
-	require.NoError(t, db.Create(&openaiChannel).Error)
+	for _, ch := range []*model.Channel{
+		&volcChannel,
+		&doubaoChannel,
+		&doubaoPluginChannel,
+		&doubaoExtendPluginChannel,
+		&otherPluginChannel,
+		&unboundPluginChannel,
+		&newAPIDoubaoChannel,
+		&openaiChannel,
+	} {
+		require.NoError(t, db.Create(ch).Error)
+	}
 
-	for _, channel := range []model.Channel{volcChannel, doubaoChannel} {
+	for _, channel := range []model.Channel{volcChannel, doubaoChannel, doubaoPluginChannel, doubaoExtendPluginChannel} {
 		require.NoError(t, db.Create(&model.VolcenginePrivateAsset{
 			ChannelID:   channel.Id,
 			AssetID:     "asset-deleted-" + channel.Name,
@@ -259,16 +278,18 @@ func TestVolcenginePrivateAssetChannelValidation(t *testing.T) {
 		return resp.Success, resp.Message
 	}
 
-	ok, msg := callGet(strconv.Itoa(volcChannel.Id), "asset-deleted-volc")
-	assert.True(t, ok, msg)
-	ok, msg = callGet(strconv.Itoa(doubaoChannel.Id), "asset-deleted-doubao")
-	assert.True(t, ok, msg)
+	for _, allowed := range []model.Channel{volcChannel, doubaoChannel, doubaoPluginChannel, doubaoExtendPluginChannel} {
+		ok, msg := callGet(strconv.Itoa(allowed.Id), "asset-deleted-"+allowed.Name)
+		assert.Truef(t, ok, "channel %s should be allowed, got: %s", allowed.Name, msg)
+	}
 
-	ok, msg = callGet(strconv.Itoa(openaiChannel.Id), "asset-deleted-volc")
-	assert.False(t, ok)
-	assert.Equal(t, "This channel does not support Volcengine private assets", msg)
+	for _, rejected := range []model.Channel{otherPluginChannel, unboundPluginChannel, newAPIDoubaoChannel, openaiChannel} {
+		ok, msg := callGet(strconv.Itoa(rejected.Id), "asset-deleted-volc")
+		assert.Falsef(t, ok, "channel %s should be rejected", rejected.Name)
+		assert.Equal(t, "This channel does not support Volcengine private assets", msg)
+	}
 
-	ok, msg = callGet("999", "asset-deleted-volc")
+	ok, msg := callGet("999", "asset-deleted-volc")
 	assert.False(t, ok)
 	assert.Equal(t, "Channel does not exist", msg)
 

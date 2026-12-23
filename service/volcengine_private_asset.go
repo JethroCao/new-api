@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -32,7 +33,20 @@ const (
 	volcenginePrivateAssetHTTPTimeout          = 60 * time.Second
 	volcenginePrivateAssetRollbackTimeout      = 15 * time.Second
 	volcenginePrivateAssetDeletingLeaseSeconds = int64(65)
+	volcengineDoubaoTaskPluginKey              = "doubao"
 )
+
+// ChannelSupportsVolcenginePrivateAssets reports whether a channel serves
+// Volcengine/BytePlus Ark models that can reference Volcengine private assets.
+func ChannelSupportsVolcenginePrivateAssets(channel *model.Channel) bool {
+	if channel == nil {
+		return false
+	}
+	if channel.Type == constant.ChannelTypeVolcEngine || channel.Type == constant.ChannelTypeDoubaoVideo {
+		return true
+	}
+	return channel.Type == constant.ChannelTypeTaskPlugin && channel.GetSetting().BindsTaskPlugin(volcengineDoubaoTaskPluginKey)
+}
 
 type VolcenginePrivateAssetCreateRequest struct {
 	URL       string `json:"url"`

@@ -4,7 +4,6 @@ import (
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -21,7 +20,7 @@ func volcenginePrivateAssetChannel(c *gin.Context) (int, bool) {
 		common.ApiErrorT(c, "Channel does not exist")
 		return 0, false
 	}
-	if channel.Type != constant.ChannelTypeVolcEngine && channel.Type != constant.ChannelTypeDoubaoVideo {
+	if !service.ChannelSupportsVolcenginePrivateAssets(channel) {
 		common.ApiErrorT(c, "This channel does not support Volcengine private assets")
 		return 0, false
 	}
