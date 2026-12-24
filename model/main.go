@@ -357,6 +357,7 @@ func migrateDB() error {
 		&TopUp{},
 		&QuotaData{},
 		&Task{},
+		&NexoraArchive{},
 		&TaskPlugin{},
 		&Model{},
 		&Vendor{},

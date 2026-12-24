@@ -636,6 +636,10 @@ func executeTaskSubmissionWith(
 	if ingressModel == "" {
 		ingressModel = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 	}
+	archiveInput := beginVideoArchive(c, relayInfo)
+	if archiveInput != nil {
+		defer archiveInput.reader.Close()
+	}
 	changed, ingressSteps, ingressRecord, ingressErr := requestplugin.SubmitIngress(c, format, ingressModel)
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 	if ingressErr != nil {
@@ -857,6 +861,9 @@ func executeTaskSubmissionWith(
 	}
 	durable = true
 	requestplugin.TaskCreated(c)
+	if archiveInput != nil {
+		defer archiveInput.commit(task)
+	}
 	if immediateTerminal {
 		// Reported once settled, whatever the settlement did.
 		defer requestplugin.ReportTask(task)

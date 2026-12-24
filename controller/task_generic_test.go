@@ -1,12 +1,17 @@
 package controller
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,11 +19,17 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	archive "github.com/QuantumNous/new-api/integrations/nexora_archive"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/QuantumNous/new-api/types"
+	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -816,4 +827,646 @@ func TestSelfTaskMediaURLGuard(t *testing.T) {
 	assert.False(t, isSelfTaskMediaURL(c, remoteURL))
 	assert.True(t, isTaskMediaFallbackLoop(remoteURL.String(), "task-1"))
 	assert.False(t, isTaskMediaFallbackLoop(remoteURL.String(), "task-2"))
+	original := system_setting.TaskPublicAddress
+	t.Cleanup(func() { system_setting.TaskPublicAddress = original })
+	system_setting.TaskPublicAddress = "https://gateway.example/media"
+	selfURL.Path = "/media/v1/tasks/task-1/artifacts/video/content"
+	assert.True(t, isSelfTaskMediaURL(nil, selfURL))
+	assert.False(t, isSelfTaskMediaURL(nil, remoteURL))
+}
+
+func TestArchiveTaskVideoDownloads(t *testing.T) {
+	task := setupPrivateChannelMediaTest(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "archive-channel-key", r.Header.Get("x-goog-api-key"))
+		assert.Empty(t, r.Header.Get("Range"))
+		if r.URL.Path == "/first" {
+			http.Redirect(w, r, "/one", http.StatusTemporaryRedirect)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = io.WriteString(w, r.URL.Path)
+	}))
+	defer upstream.Close()
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", task.ChannelId).Updates(map[string]any{
+		"type": constant.ChannelTypeGemini, "base_url": upstream.URL, "key": "archive-channel-key",
+	}).Error)
+	task.SetData(map[string]any{"response": map[string]any{
+		"generateVideoResponse": map[string]any{
+			"generatedSamples": []any{
+				map[string]any{"video": map[string]any{"uri": upstream.URL + "/first"}},
+			},
+		},
+	}})
+	var contents []string
+	collect := func(artifact types.TaskArtifact, r io.Reader) error {
+		assert.Equal(t, "video", artifact.Type)
+		assert.Equal(t, "video/mp4", artifact.MimeType)
+		raw, err := io.ReadAll(r)
+		if err == nil {
+			contents = append(contents, string(raw))
+		}
+		return err
+	}
+	require.NoError(t, archiveTaskVideos(t.Context(), task, 4, collect))
+	assert.Equal(t, []string{"/one"}, contents)
+	task.PrivateData.Execution = nil
+	task.Action = constant.TaskActionTextToVideo
+	task.PrivateData.ResultURL = "data:video/mp4;base64,Y2xpcA=="
+	require.NoError(t, archiveTaskVideos(t.Context(), task, 4, collect))
+	require.Error(t, archiveTaskVideos(t.Context(), task, 3, collect))
+	task.PrivateData.ResultDiscarded = true
+	require.Error(t, archiveTaskVideos(t.Context(), task, 4, collect))
+	task.PrivateData.ResultDiscarded = false
+	task.PrivateData.ResultURL = ""
+	require.Error(t, archiveTaskVideos(t.Context(), task, 4, collect))
+	assert.Equal(t, []string{"/one", "clip"}, contents)
+}
+
+type archiveVideoBatch struct{}
+
+func (archiveVideoBatch) BuildContentRequest(_ context.Context, _ *model.Task, key string, _ relaychannel.TaskArtifactClientRequest) (*relaychannel.TaskContentRequest, error) {
+	return &relaychannel.TaskContentRequest{URL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString([]byte(key))}, nil
+}
+
+func TestArchiveVideoArtifactsPreserveProviderOrder(t *testing.T) {
+	artifacts := []types.TaskArtifact{{Type: "image", Key: "poster"}, {Type: "video", Key: "v2"}, {Type: "video", Key: "v1"}}
+	var videos []string
+	collect := func(artifact types.TaskArtifact, r io.Reader) error {
+		raw, err := io.ReadAll(r)
+		assert.Equal(t, artifact.Key, string(raw))
+		videos = append(videos, string(raw))
+		return err
+	}
+	task := &model.Task{Status: model.TaskStatusSuccess}
+	require.NoError(t, archiveVideoArtifacts(t.Context(), task, artifacts, archiveVideoBatch{}, 16, collect))
+	require.Error(t, archiveVideoArtifacts(t.Context(), task, artifacts[:1], archiveVideoBatch{}, 16, collect))
+	assert.Equal(t, []string{"v2", "v1"}, videos)
+}
+
+func TestArchiveVideoRejectsIncompleteDownloads(t *testing.T) {
+	task := setupPrivateChannelMediaTest(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		switch r.URL.Path {
+		case "/range":
+			w.WriteHeader(http.StatusPartialContent)
+		case "/empty":
+			return
+		case "/truncated":
+			w.Header().Set("Content-Length", "10")
+		case "/oversized":
+			w.(http.Flusher).Flush()
+			_, _ = io.WriteString(w, "0123456789")
+		case "/error":
+			w.Header().Set("Content-Type", "application/json")
+		case "/inline":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"done":true,"videos":[{"bytes":"Y2xpcA=="}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, "too short")
+	}))
+	defer upstream.Close()
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", task.ChannelId).Update("base_url", upstream.URL).Error)
+	artifact := types.TaskArtifact{Key: "video", Type: "video"}
+	var saved []string
+	collect := func(artifact types.TaskArtifact, reader io.Reader) error {
+		raw, err := io.ReadAll(reader)
+		if err == nil {
+			saved = append(saved, string(raw))
+		}
+		return err
+	}
+	for _, path := range []string{"/range", "/empty", "/truncated", "/oversized", "/error"} {
+		descriptor := &relaychannel.TaskContentRequest{URL: upstream.URL + path}
+		require.Error(t, archiveVideo(t.Context(), task, artifact, descriptor, 10, collect), path)
+	}
+	assert.Empty(t, saved)
+	descriptor := &relaychannel.TaskContentRequest{URL: upstream.URL + "/inline",
+		ContentPath: []any{"videos", 0, "bytes"}, MimeType: "video/mp4"}
+	require.NoError(t, archiveVideo(t.Context(), task, artifact, descriptor, 4, collect))
+	assert.Equal(t, []string{"clip"}, saved)
+}
+
+func TestArchiveReferenceAlwaysBlocksPrivateHosts(t *testing.T) {
+	original := *system_setting.GetFetchSetting()
+	t.Cleanup(func() { *system_setting.GetFetchSetting() = original })
+	*system_setting.GetFetchSetting() = system_setting.FetchSetting{AllowPrivateIp: true}
+	for _, rawURL := range []string{
+		"file:///etc/hosts", "http://user:password@127.0.0.1/", "http://127.0.0.1/", "https://[::1]/",
+		"http://[::ffff:10.0.0.1]/", "http://169.254.169.254/", "http://localhost/",
+	} {
+		err := archiveReference(t.Context(), rawURL, 100, func(string, io.Reader) error {
+			t.Fatal("unexpected consumer call")
+			return nil
+		})
+		assert.ErrorIs(t, err, errTaskMediaRequestRejected, rawURL)
+	}
+}
+
+// Exercise the real OSS client against an isolated HTTP fixture, including
+// the HEAD metadata check that gates early deletion of bridge inputs.
+func localArchiveStore(t *testing.T) *archive.Store {
+	t.Helper()
+	type stored struct {
+		data              []byte
+		mime, hash, owner string
+	}
+	objects := map[string]stored{}
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		assert.True(t, strings.HasPrefix(r.Header.Get("Authorization"), "OSS4-HMAC-SHA256 "))
+		key := r.URL.Path
+		obj, found := objects[key]
+		switch r.Method {
+		case http.MethodPut:
+			assert.Equal(t, "private", r.Header.Get("X-Oss-Object-Acl"))
+			assert.Equal(t, "true", r.Header.Get("X-Oss-Forbid-Overwrite"))
+			if found {
+				w.WriteHeader(409)
+				_, _ = io.WriteString(w, "<Error><Code>FileAlreadyExists</Code><Message>Conflict</Message></Error>")
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			objects[key] = stored{body, r.Header.Get("Content-Type"), r.Header.Get("X-Oss-Meta-Sha256"), r.Header.Get("X-Oss-Meta-Archive-Owner")}
+			w.WriteHeader(200)
+		case http.MethodGet, http.MethodHead:
+			if !found {
+				w.WriteHeader(404)
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>")
+				}
+				return
+			}
+			w.Header().Set("X-Oss-Meta-Sha256", obj.hash)
+			w.Header().Set("X-Oss-Meta-Archive-Owner", obj.owner)
+			w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(obj.data)))
+			w.Header().Set("Content-Type", obj.mime)
+			w.Header().Set("Content-Length", fmt.Sprint(len(obj.data)))
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(obj.data)
+			}
+		case http.MethodDelete:
+			delete(objects, key)
+			w.WriteHeader(204)
+		default:
+			t.Errorf("unexpected archive request %s", r.Method)
+		}
+	}))
+	t.Cleanup(server.Close)
+	cli, err := oss.New(server.URL, "local-id", "local-secret", oss.Region("cn-hangzhou"), oss.AuthVersion(oss.AuthV4), oss.UseCname(true), oss.HTTPClient(server.Client()))
+	require.NoError(t, err)
+	bucket, err := cli.Bucket("nexora-test")
+	require.NoError(t, err)
+	return &archive.Store{Bucket: bucket, Name: "nexora-test", Region: "cn-hangzhou", Prefix: "prod/videos", TempDir: t.TempDir()}
+}
+
+func TestNexoraArchiveSubmissionThroughExport(t *testing.T) {
+	oldDB, oldArchive, oldLogs := model.DB, nexoraArchive, common.LogConsumeEnabled
+	t.Cleanup(func() { model.DB, nexoraArchive, common.LogConsumeEnabled = oldDB, oldArchive, oldLogs })
+	model.DB, _ = openTaskDialectDatabase(t, &model.Task{}, &model.NexoraArchive{}, &model.User{}, &model.Channel{})
+	common.LogConsumeEnabled = false
+	dir := filepath.Join(t.TempDir(), "local")
+	key := bytes.Repeat([]byte{7}, 32)
+	spool, err := archive.OpenSpool(dir, key, 1<<20)
+	require.NoError(t, err)
+	a := &videoArchive{store: localArchiveStore(t), groups: archiveScope("internal"), spool: spool, handoffs: make(chan struct{}, 1)}
+	nexoraArchive = a
+	c := taskSubmissionTestContext()
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"plugin-model","prompt":"a landscape","seconds":8,"ratio":"16:9","images":["data:image/png;base64,aW1hZ2U="],"api_key":"never-persist-this"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("Authorization", "Bearer secret")
+	var events []string
+	info := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+	assert.Nil(t, beginVideoArchive(c, info))
+	info.UsingGroup = "internal"
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		body, readErr := io.ReadAll(c.Request.Body)
+		require.NoError(t, readErr)
+		assert.Contains(t, string(body), "a landscape")
+		return &relay.TaskSubmitResult{UpstreamTaskID: "provider-only", Platform: "video-test"}, nil
+	})
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	common.CleanupBodyStorage(c)
+	// Restart between acceptance and material upload, using only the local spool.
+	recovered, err := archive.OpenSpool(dir, key, 1<<20)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	first := true
+	recovered.Run(ctx, func(_ context.Context, captured archive.Capture) error {
+		first = false
+		defer cancel()
+		require.NoError(t, a.upload(t.Context(), captured))
+		require.NoError(t, a.upload(t.Context(), captured))
+		return nil
+	})
+	require.False(t, first)
+	items, err := model.PendingNexoraArchives(t.Context(), time.Now().Unix(), 10)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	task := outcome.Task
+	task.Action = constant.TaskActionImageToVideo
+	task.Status = model.TaskStatusSuccess
+	task.FinishTime = 123
+	task.PrivateData.ResultURL = "data:video/mp4;base64,dmlkZW8="
+	require.NoError(t, model.DB.Save(task).Error)
+	require.NoError(t, a.process(t.Context(), items[0]))
+	var entry model.NexoraArchive
+	require.NoError(t, model.DB.First(&entry, items[0].ID).Error)
+	require.Equal(t, model.NexoraArchiveComplete, entry.Status, entry.LastError)
+	dest := filepath.Join(t.TempDir(), "task.zip")
+	day := time.Unix(task.SubmitTime, 0).UTC().Format("2006/01/02")
+	root := "prod/videos/" + day + "/" + task.TaskID + "/"
+	for _, file := range []string{"inputs/001.png", "inputs/index.json", "outputs/001.mp4", "manifest.json"} {
+		_, err := a.store.Inspect(t.Context(), root+file)
+		require.NoError(t, err, file)
+	}
+	require.NoError(t, a.store.Export(t.Context(), task.UserId, []string{task.TaskID}, dest, archive.ExportOptions{Day: day}))
+	z, err := zip.OpenReader(dest)
+	require.NoError(t, err)
+	defer z.Close()
+	files := map[string]string{}
+	for _, file := range z.File {
+		reader, openErr := file.Open()
+		require.NoError(t, openErr)
+		data, readErr := io.ReadAll(reader)
+		require.NoError(t, readErr)
+		require.NoError(t, reader.Close())
+		files[filepath.Base(file.Name)] = string(data)
+	}
+	assert.Equal(t, "image", files["图片1.png"])
+	assert.Equal(t, "video", files["成片.mp4"])
+	assert.Equal(t, "a landscape", files["提示词.txt"])
+	assert.NotContains(t, files["信息.json"], "never-persist-this")
+	assert.NotContains(t, files["信息.json"], "provider-only")
+	assert.Contains(t, files["信息.json"], "16:9")
+	require.Error(t, a.store.Export(t.Context(), task.UserId+1, []string{task.TaskID}, dest+".zip", archive.ExportOptions{Day: day}))
+}
+
+func TestNexoraArchiveInputRecovery(t *testing.T) {
+	testArchiveInputRecovery(t, localArchiveStore(t))
+}
+
+func testArchiveInputRecovery(t *testing.T, store *archive.Store) {
+	t.Helper()
+	old := model.DB
+	t.Cleanup(func() { model.DB = old })
+	model.DB, _ = openTaskDialectDatabase(t, &model.Task{}, &model.NexoraArchive{})
+	a := &videoArchive{store: store, groups: archiveScope("internal")}
+	const day = "2026/12/20"
+	created := time.Date(2026, 12, 20, 23, 59, 59, 0, time.UTC).Unix()
+	for _, scenario := range []string{"missing", "replaced", "copied_metadata", "interrupted", "partial_url", "lost_index_ack", "foreign_input"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			task := &model.Task{TaskID: "task_recovery_" + scenario, UserId: 7, ChannelId: 3, Platform: "dreamina-cli", Group: "internal", Status: model.TaskStatusInProgress, SubmitTime: created + 2}
+			task.SetData(map[string]any{"created_at": created})
+			require.NoError(t, model.DB.Create(task).Error)
+			c := archive.Capture{Day: day, ID: task.ID, UserID: task.UserId, ChannelID: task.ChannelId, TaskID: task.TaskID, Model: "seedance_2.5", Group: task.Group, Submitted: task.SubmitTime, ContentType: "application/json", Body: []byte(`{"images":["data:image/png;base64,aW1hZ2U=","data:image/png;base64,YmJi"]}`)}
+			root, err := store.Root(day, task.TaskID)
+			require.NoError(t, err)
+			video, err := store.Save(ctx, root+"outputs/001.mp4", "video/mp4", strings.NewReader("video"), 16)
+			require.NoError(t, err)
+
+			switch scenario {
+			case "interrupted", "partial_url", "lost_index_ack", "foreign_input":
+				testInterruptedArchive(t, a, task, c, root, scenario)
+			default:
+				testChangedReference(t, a, task, c, root, scenario, created)
+			}
+			retained, err := store.Inspect(ctx, video.Key)
+			require.NoError(t, err)
+			assert.Equal(t, video, retained)
+		})
+	}
+}
+
+func testInterruptedArchive(t *testing.T, a *videoArchive, task *model.Task, c archive.Capture, root, scenario string) {
+	t.Helper()
+	ctx, store := t.Context(), a.store
+	first, second := root+"inputs/001.png", root+"inputs/002.png"
+	indexed := scenario == "lost_index_ack" || scenario == "foreign_input"
+	fail := &archiveUploadFault{Bucket: store.Bucket, stop: second}
+	if indexed {
+		fail.stop = root + "inputs/index.json"
+	}
+	store.Bucket = fail
+	defer func() { store.Bucket = fail.Bucket }()
+	if scenario == "partial_url" {
+		// The source expired, and its extension never matched the stored type.
+		c.Body = []byte(`{"images":["https://example.invalid/expired.jpg","data:image/png;base64,YmJi"]}`)
+		_, err := store.SaveReference(ctx, c, 1, "image/png", strings.NewReader("image"), 16)
+		require.NoError(t, err)
+	} else {
+		require.ErrorIs(t, a.upload(ctx, c), io.ErrUnexpectedEOF)
+	}
+	fail.stop = ""
+	_, err := store.Inspect(ctx, first)
+	require.NoError(t, err)
+	task.Status = model.TaskStatusFailure
+	task.SetData(map[string]any{"status": "failed"})
+	require.NoError(t, model.DB.Save(task).Error)
+	c.Replay = true
+	if scenario == "foreign_input" {
+		require.NoError(t, store.Bucket.DeleteObject(second))
+	}
+	var other archive.Object
+	if scenario != "lost_index_ack" {
+		// An unrelated replacement or conflicting object must survive.
+		other, err = store.Save(ctx, second, "image/png", strings.NewReader("unrelated"), 16)
+		require.NoError(t, err)
+	}
+	if !indexed {
+		fail.blockDelete = first
+		require.ErrorIs(t, a.upload(ctx, c), io.ErrClosedPipe)
+		fail.blockDelete = ""
+	}
+	require.NoError(t, a.upload(ctx, c))
+	require.NoError(t, a.upload(ctx, c))
+	if indexed {
+		var item model.NexoraArchive
+		require.NoError(t, model.DB.Where("task_row_id = ?", task.ID).First(&item).Error)
+		require.NoError(t, a.process(ctx, item))
+		require.NoError(t, model.DB.First(&item, item.ID).Error)
+		assert.Equal(t, model.NexoraArchiveSkipped, item.Status)
+	}
+	remaining, err := store.Inspect(ctx, second)
+	if other.Key != "" {
+		require.NoError(t, err)
+		assert.Equal(t, other, remaining)
+	} else {
+		require.Error(t, err)
+	}
+	_, err = store.Inspect(ctx, first)
+	require.Error(t, err)
+	_, err = store.LoadInput(ctx, task.UserId, task.TaskID, c.Day)
+	require.Error(t, err)
+}
+
+func testChangedReference(t *testing.T, a *videoArchive, task *model.Task, c archive.Capture, root, scenario string, created int64) {
+	t.Helper()
+	store, ctx := a.store, t.Context()
+	first, marker := root+"inputs/001.png", root+"inputs/verified.json"
+	require.NoError(t, a.upload(ctx, c))
+	input, err := store.LoadInput(ctx, task.UserId, task.TaskID, c.Day)
+	require.NoError(t, err)
+	require.NoError(t, store.Bucket.DeleteObject(first))
+	if scenario != "missing" {
+		digest := fmt.Sprintf("%x", sha256.Sum256([]byte("other")))
+		if scenario == "copied_metadata" {
+			digest = input.Materials[0].Object.SHA256
+		}
+		require.NoError(t, store.Bucket.PutObject(first, strings.NewReader("other"), oss.ObjectACL(oss.ACLPrivate), oss.ForbidOverWrite(true), oss.ContentType("image/png"), oss.Meta("sha256", digest)))
+	}
+	task.Status = model.TaskStatusSuccess
+	task.FinishTime = created + 60
+	task.SetData(map[string]any{"created_at": created, "storage": "oss", "video_count": 1})
+	require.NoError(t, model.DB.Save(task).Error)
+	var item model.NexoraArchive
+	require.NoError(t, model.DB.Where("task_row_id = ?", task.ID).First(&item).Error)
+	require.NoError(t, a.process(ctx, item))
+	require.NoError(t, model.DB.First(&item, item.ID).Error)
+	assert.Equal(t, model.NexoraArchivePending, item.Status)
+	assert.Equal(t, "verify_reference", item.LastError)
+	assert.Positive(t, item.NextAttempt)
+	_, err = store.Inspect(ctx, marker)
+	require.Error(t, err)
+	_, err = store.Load(ctx, task.UserId, task.TaskID, c.Day)
+	require.Error(t, err)
+	if scenario != "missing" {
+		require.NoError(t, store.Bucket.DeleteObject(first))
+	}
+	_, err = store.SaveReference(ctx, c, 1, "image/png", strings.NewReader("image"), 16)
+	require.NoError(t, err)
+	require.NoError(t, a.process(ctx, item))
+	require.NoError(t, model.DB.First(&item, item.ID).Error)
+	assert.Equal(t, model.NexoraArchiveComplete, item.Status)
+	_, err = store.Inspect(ctx, marker)
+	require.NoError(t, err)
+}
+
+type archiveUploadFault struct {
+	archive.Bucket
+	stop, blockDelete string
+}
+
+func (b *archiveUploadFault) PutObject(key string, body io.Reader, opts ...oss.Option) error {
+	if key != b.stop {
+		return b.Bucket.PutObject(key, body, opts...)
+	}
+	if strings.HasSuffix(key, "/index.json") {
+		if err := b.Bucket.PutObject(key, body, opts...); err != nil {
+			return err
+		}
+	}
+	return io.ErrUnexpectedEOF
+}
+
+func (b *archiveUploadFault) DeleteObject(key string, opts ...oss.Option) error {
+	if key == b.blockDelete {
+		return io.ErrClosedPipe
+	}
+	return b.Bucket.DeleteObject(key, opts...)
+}
+
+func TestNexoraArchiveTerminalStates(t *testing.T) {
+	old := model.DB
+	t.Cleanup(func() { model.DB = old })
+	model.DB, _ = openTaskDialectDatabase(t, &model.Task{}, &model.NexoraArchive{}, &model.Channel{})
+	a := &videoArchive{store: localArchiveStore(t), groups: archiveScope("internal")}
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name, source, status, reason string
+	}{
+		{"retry", "data:image/png;base64,aW1hZ2U=", model.NexoraArchiveComplete, ""},
+		{"replay", "http://127.0.0.1/expired", model.NexoraArchiveComplete, ""},
+		{"failed", "data:image/png;base64,aW1hZ2U=", model.NexoraArchiveSkipped, "not_generated"},
+		{"restricted", "http://127.0.0.1/input.png", model.NexoraArchiveFailed, "incomplete_references"},
+		{"private", "asset://privateImage", model.NexoraArchiveFailed, "incomplete_references"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const day = "2026/12/20"
+			created := time.Date(2026, 12, 20, 23, 59, 59, 0, time.UTC).Unix()
+			task := &model.Task{TaskID: "task_" + tc.name, UserId: 7, ChannelId: 3, Platform: "dreamina-cli", Group: "internal", Status: model.TaskStatusInProgress, SubmitTime: created + 2}
+			task.SetData(map[string]any{"created_at": created})
+			require.NoError(t, model.DB.Create(task).Error)
+			c := archive.Capture{ID: task.ID, UserID: task.UserId, ChannelID: task.ChannelId, TaskID: task.TaskID, Model: "seedance_2.5", Group: task.Group, Submitted: time.Now().Unix(), ContentType: "application/json", Body: []byte(fmt.Sprintf(`{"images":[%q],"prompt":"a scene"}`, tc.source))}
+			if tc.name == "replay" {
+				c.Replay = true
+				root, err := a.store.Root(day, task.TaskID)
+				require.NoError(t, err)
+				_, err = a.store.Save(ctx, root+"inputs/001.png", "image/png", strings.NewReader("image"), 10)
+				require.NoError(t, err)
+			}
+			require.NoError(t, a.upload(ctx, c))
+			var item model.NexoraArchive
+			require.NoError(t, model.DB.Where("task_row_id = ?", task.ID).First(&item).Error)
+			marker := a.store.Prefix + "/" + day + "/" + task.TaskID + "/inputs/verified.json"
+			_, err := a.store.Inspect(ctx, marker)
+			require.Error(t, err)
+			m, err := a.store.LoadInput(ctx, task.UserId, task.TaskID, day)
+			require.NoError(t, err)
+			require.Len(t, m.Materials, 1)
+			if tc.name == "failed" {
+				task.Status = model.TaskStatusFailure
+			} else {
+				task.Status = model.TaskStatusSuccess
+			}
+			require.NoError(t, model.DB.Save(task).Error)
+			if tc.name == "retry" {
+				require.NoError(t, a.process(ctx, item))
+				require.NoError(t, model.DB.First(&item, item.ID).Error)
+				require.Equal(t, model.NexoraArchivePending, item.Status)
+				assert.Equal(t, 1, item.Attempts)
+				assert.Positive(t, item.NextAttempt)
+				assert.Equal(t, "video_transfer", item.LastError)
+				_, err = a.store.Inspect(ctx, marker)
+				require.Error(t, err)
+			}
+			key := "prod/videos/2026/12/20/" + task.TaskID + "/outputs/001.mp4"
+			if task.Status == model.TaskStatusSuccess {
+				require.NoError(t, a.store.Bucket.PutObject(key, strings.NewReader("video"), oss.ObjectACL(oss.ACLPrivate), oss.ForbidOverWrite(true), oss.ContentType("video/mp4"), oss.Meta("sha256", fmt.Sprintf("%x", sha256.Sum256([]byte("video"))))))
+				urls := []string{"https://nexora-test.oss-cn-hangzhou.aliyuncs.com/" + key + "?signature=sensitive"}
+				if tc.name == "retry" {
+					task.SetData(map[string]any{"created_at": created, "video_count": 2, "video_urls": urls})
+					_, reason, incomplete := a.finish(ctx, task, item.InputKey)
+					require.ErrorIs(t, incomplete, errArchiveMedia)
+					assert.Equal(t, "incomplete_videos", reason)
+					_, err = a.store.Inspect(ctx, marker)
+					require.Error(t, err)
+					_, err = a.store.Load(ctx, task.UserId, task.TaskID, day)
+					require.Error(t, err)
+				}
+				task.SetData(map[string]any{"created_at": created, "video_count": 1, "video_urls": urls})
+				require.NoError(t, model.DB.Save(task).Error)
+			}
+			require.NoError(t, a.process(ctx, item))
+			require.NoError(t, model.DB.First(&item, item.ID).Error)
+			require.Equal(t, tc.status, item.Status, item.LastError)
+			assert.Equal(t, tc.reason, item.LastError)
+			_, err = a.store.Inspect(ctx, marker)
+			if tc.status != model.NexoraArchiveComplete {
+				require.Error(t, err)
+				require.Error(t, a.store.Export(ctx, task.UserId, []string{task.TaskID}, filepath.Join(t.TempDir(), "incomplete.zip"), archive.ExportOptions{Day: day}))
+				if tc.name == "failed" {
+					_, err = a.store.Inspect(ctx, m.Materials[0].Object.Key)
+					require.Error(t, err)
+					_, err = a.store.LoadInput(ctx, task.UserId, task.TaskID, day)
+					require.Error(t, err)
+				}
+				return
+			}
+			require.NoError(t, err)
+			final, err := a.store.Load(ctx, task.UserId, task.TaskID, day)
+			require.NoError(t, err)
+			require.Len(t, final.Videos, 1)
+			assert.Equal(t, key, final.Videos[0].Key)
+			r, err := a.store.Bucket.GetObject(marker)
+			require.NoError(t, err)
+			defer r.Close()
+			data, err := io.ReadAll(r)
+			require.NoError(t, err)
+			ref := m.Materials[0].Object
+			assert.JSONEq(t, fmt.Sprintf(`{"task_id":%q,"sha256":[%q],"files":[{"name":"001.png","size":5,"etag":"\"%s\""}]}`, task.TaskID, ref.SHA256, ref.SHA256), string(data))
+		})
+	}
+}
+
+// Real OSS SDK requests against the local server. The historical object is
+// already in place. Its signed URL has expired, and the gateway recorded
+// the job on the UTC day after it was admitted by the bridge.
+func TestNexoraArchiveLegacyExport(t *testing.T) {
+	s := localArchiveStore(t)
+	ctx := t.Context()
+	const bridgeID = "7ad51284-4c4f-40cb-84c4-aeaad2f99e96"
+	const prefix = "prod/videos/2026/11/12/"
+	const host = "https://nexora-test.oss-cn-hangzhou.aliyuncs.com/"
+	created := time.Date(2026, 11, 12, 23, 59, 59, 0, time.UTC).Unix()
+	task := &model.Task{
+		ID: 51, UserId: 8, ChannelId: 3, Platform: "dreamina-cli", TaskID: "task_legacy", Status: model.TaskStatusSuccess,
+		SubmitTime: created + 2, FinishTime: created + 123,
+		Properties:  model.Properties{OriginModelName: "seedance_2.5", Input: "do not guess the missing prompt"},
+		PrivateData: model.TaskPrivateData{UpstreamTaskID: bridgeID},
+	}
+	opts := archive.ExportOptions{Lookup: func(context.Context, int, string) (*model.Task, error) { return task, nil }}
+	put := func(key, mt, data string) {
+		t.Helper()
+		require.NoError(t, s.Bucket.PutObject(key, strings.NewReader(data), oss.ObjectACL(oss.ACLPrivate), oss.ForbidOverWrite(true), oss.ContentType(mt), oss.Meta("sha256", fmt.Sprintf("%x", sha256.Sum256([]byte(data))))))
+	}
+	root := prefix + task.TaskID + "/"
+	first := root + "outputs/001.mp4"
+	second := root + "outputs/002.mp4"
+	put(first, "video/mp4", "first")
+	put(second, "video/mp4", "second")
+	urls := []string{host + first + "?Expires=1&Signature=expired", host + second + "?Expires=1&Signature=expired"}
+	receipt := map[string]any{"object": "video", "status": "completed", "storage": "oss", "created_at": created, "id": bridgeID, "video_count": 2, "video_urls": urls}
+	task.SetData(receipt)
+	dest := filepath.Join(t.TempDir(), "videos.zip")
+	ids := []string{task.TaskID}
+	require.NoError(t, s.Export(ctx, 8, ids, dest, opts))
+	z, err := zip.OpenReader(dest)
+	require.NoError(t, err)
+	files := map[string]string{}
+	for _, file := range z.File {
+		r, err := file.Open()
+		require.NoError(t, err)
+		b, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		files[file.Name] = string(b)
+	}
+	require.NoError(t, z.Close())
+	require.Len(t, files, 3)
+	assert.Equal(t, "first", files["51_seedance_2.5/成片.mp4"])
+	assert.Equal(t, "second", files["51_seedance_2.5/成片2.mp4"])
+	var info map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(files["51_seedance_2.5/信息.json"], &info))
+	assert.Equal(t, "video_only", info["archive_mode"])
+	assert.NotContains(t, info, "prompt")
+	assert.NotContains(t, info, "materials")
+	assert.NotContains(t, files["51_seedance_2.5/信息.json"], "Signature")
+	_, err = s.Inspect(ctx, root+"manifest.json")
+	require.Error(t, err, "historical export must not write a new manifest")
+	reject := func(user int, options archive.ExportOptions) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "invalid.zip")
+		require.Error(t, s.Export(ctx, user, ids, p, options))
+		require.NoFileExists(t, p)
+	}
+	reject(9, opts)
+	reject(8, archive.ExportOptions{Day: "2026/11/12"})
+	receipt["video_url"] = host + second
+	task.SetData(receipt)
+	reject(8, opts)
+	receipt["video_url"] = host + first + "?Expires=42"
+	task.SetData(receipt)
+	require.NoError(t, s.Export(ctx, 8, ids, filepath.Join(t.TempDir(), "resigned.zip"), opts))
+	delete(receipt, "video_url")
+	receipt["video_urls"] = []string{host + prefix + "task_different/outputs/001.mp4", urls[1]}
+	task.SetData(receipt)
+	reject(8, opts)
+	receipt["video_urls"] = urls[:1]
+	task.SetData(receipt)
+	reject(8, opts)
+	oldKey := prefix + bridgeID + "/outputs/001.mp4"
+	put(oldKey, "video/mp4", "older")
+	delete(receipt, "video_urls")
+	receipt["video_count"] = 1
+	receipt["video_url"] = host + oldKey + "?Expires=1"
+	task.SetData(receipt)
+	require.NoError(t, s.Export(ctx, 8, ids, filepath.Join(t.TempDir(), "uuid.zip"), opts))
+	task.PrivateData.UpstreamTaskID = "another"
+	reject(8, opts)
+	task.PrivateData.UpstreamTaskID = bridgeID
+	receipt["video_url"] = urls[0]
+	task.SetData(receipt)
+	put(root+"inputs/index.json", "application/json", "{}")
+	reject(8, opts)
+	put(root+"manifest.json", "application/json", "broken")
+	reject(8, opts)
 }

@@ -188,6 +188,8 @@ func main() {
 	// (DB-lease dedup across masters + run history), then start the runner that
 	// schedules and executes them. Master-only execution and the UpdateTask
 	// switch are enforced inside the runner and each handler's Enabled().
+	stopArchive := controller.StartNexoraArchive()
+	defer stopArchive()
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
 

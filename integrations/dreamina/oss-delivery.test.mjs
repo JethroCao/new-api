@@ -35,6 +35,132 @@ test('OSS delivery waits for upload, retries without generation, checkpoints and
  const persisted=JSON.parse(await readFile(join(dir,id+'.json'),'utf8'));assert.equal(persisted.files[0].oss.sha256,digest);
  assert.equal(plugin.protocols.openai_video.render({},{status:'IN_PROGRESS',data:receipt}).video_url,undefined);
 });
+test('gateway receipt permits early input cleanup only after every original CLI upload matches in order',async t=>{
+ const {bridge,j,dir}=await fixture(t);
+ for(const name of ['NEXORA_ARCHIVE_DREAMINA_INPUTS','NEXORA_ARCHIVE_PREFIX']){
+  const original=process.env[name];
+  t.after(()=>{if(original===undefined)delete process.env[name];else process.env[name]=original;});
+  delete process.env[name];
+ }
+ for(const [index,bytes] of ['first','second'].entries()){
+  const filename=id+'-input-'+index+'.png';
+  await writeFile(join(dir,filename),bytes);
+  j.inputs.push({filename,type:'image',uploaded:true,sha256:createHash('sha256').update(bytes).digest('hex')});
+ }
+ // The date is the bridge admission day in UTC, even when completion is a day later.
+ j.created_at=Date.parse('2026-11-11T23:59:59Z')/1000;
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-11-12T00:00:10Z')});
+ j.outputStorage.prefix='company/media';
+ const root='company/media/2026/11/11/task_oss_test';
+ const receiptKey=root+'/inputs/verified.json';
+ const hashes=j.inputs.map(input=>input.sha256),calls=[],checks=[];
+ const files=[{name:'001.png',size:5,etag:'"FIRST"'},{name:'002.png',size:6,etag:'"SECOND"'}];
+ const receipt={task_id:j.gatewayTaskId,sha256:hashes,files};
+ const keys=files.map(file=>root+'/inputs/'+file.name);
+ let marker,secondHeaders,slow=false;
+ bridge.oss={
+  upload:async(file,path,dest,key)=>({bucket:dest.bucket,region:dest.region,key,size:file.size,sha256:file.sha256}),
+  sign:async()=> 'https://test.example/output',
+  client:{get:async(key,options)=>{
+   calls.push(key);
+   assert.equal(options.headers.Range,'bytes=0-32768');
+   assert.equal(options.timeout,2500);
+   if(marker===undefined)throw Error('temporary storage error');
+   return {content:Buffer.from(marker)};
+  },head:async(key,{timeout})=>{
+   checks.push({key,timeout});
+   const i=keys.indexOf(key);
+   if(slow)t.mock.timers.tick(i===0?14500:500);
+   if(i===1 && secondHeaders instanceof Error)throw secondHeaders;
+   return {res:{headers:{etag:files[i].etag,'content-length':String(files[i].size),
+    'x-oss-meta-sha256':hashes[i],...(i===1?secondHeaders:{})}}};
+  }},
+ };
+ await bridge.uploadOutputs(j);
+ assert.equal(j.status,'completed');
+ assert.equal(j.files[0].oss.key,root+'/outputs/001.mp4');
+ assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+ assert.deepEqual(calls,[],'disabled by default');
+ process.env.NEXORA_ARCHIVE_DREAMINA_INPUTS='true';
+ const invalidReceipts=[undefined,'invalid JSON',JSON.stringify(receipt).padEnd(32769),
+     JSON.stringify({task_id:j.gatewayTaskId,sha256:hashes}),
+     JSON.stringify({...receipt,task_id:'task_other'}),JSON.stringify({...receipt,sha256:hashes.slice(0,1)}),
+     JSON.stringify({...receipt,sha256:hashes.toReversed()}),JSON.stringify({...receipt,files:files.slice(0,1)}),
+     ...[{name:'001.png'},{name:'002.png/../other.png'},{name:'002.json'},{size:0},{etag:''}].map(patch=>
+      JSON.stringify({...receipt,files:[files[0],{...files[1],...patch}]}))];
+ for(marker of invalidReceipts){
+  assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+ }
+ assert.deepEqual(calls,Array(invalidReceipts.length).fill(receiptKey));
+ assert.deepEqual(checks,[],'reject an invalid receipt before probing any input');
+ marker=JSON.stringify(receipt);
+ j.inputs[0].uploaded=false;
+ await bridge.save(j);
+ assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+ assert.equal(calls.length,invalidReceipts.length);
+ j.inputs[0].uploaded=true;
+ await bridge.save(j);
+ for(secondHeaders of [Object.assign(Error('missing'),{status:404}),Object.assign(Error('denied'),{status:403}),
+     {etag:'"REPLACED"'},{'content-length':'7'},{'x-oss-meta-sha256':hashes[0]}]){
+  assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+  assert.deepEqual(checks.splice(0),keys.map(key=>({key,timeout:2500})));
+ }
+ secondHeaders=undefined;
+ slow=true;
+ assert.equal((await bridge.cleanupMedia()).deleted_files,0,'a late HEAD cannot authorize early deletion');
+ assert.deepEqual(checks.splice(0),[{key:keys[0],timeout:2500},{key:keys[1],timeout:500}]);
+ slow=false;
+ for(const input of j.inputs)assert.ok((await stat(join(dir,input.filename))).isFile());
+ // Changing the gateway's own archive prefix cannot redirect a bridge receipt.
+ process.env.NEXORA_ARCHIVE_PREFIX='custom/tasks';
+ const before=calls.length;
+ assert.equal((await bridge.cleanupMedia()).deleted_files,2);
+ assert.equal(calls.length,before+1,'one receipt per job, only for confirmed CLI uploads');
+ assert.equal(calls.at(-1),receiptKey);
+ assert.deepEqual(checks,keys.map(key=>({key,timeout:2500})));
+ for(const input of j.inputs)await assert.rejects(stat(join(dir,input.filename)),{code:'ENOENT'});
+ assert.deepEqual(await readFile(join(dir,j.files[0].filename)),video);
+});
+
+test('early cleanup skips mismatched or missing OSS output identities before reading any receipt',async t=>{
+ const {bridge,j,dir}=await fixture(t);
+ const original=process.env.NEXORA_ARCHIVE_DREAMINA_INPUTS;
+ t.after(()=>{if(original===undefined)delete process.env.NEXORA_ARCHIVE_DREAMINA_INPUTS;else process.env.NEXORA_ARCHIVE_DREAMINA_INPUTS=original;});
+ process.env.NEXORA_ARCHIVE_DREAMINA_INPUTS='true';
+ const filename=id+'-input-0.png',sha256=createHash('sha256').update('reference').digest('hex');
+ j.inputs=[{filename,type:'image',uploaded:true,sha256}];
+ await writeFile(join(dir,filename),'reference');
+ let calls=0;
+ bridge.oss={
+  upload:async(file,path,dest,key)=>({bucket:dest.bucket,region:dest.region,key,size:file.size,sha256:file.sha256}),
+  sign:async()=> 'https://test.example/output',
+  client:{get:async()=>{
+   calls++;
+   return {content:Buffer.from(JSON.stringify({task_id:j.gatewayTaskId,sha256:[sha256],files:[{name:'001.png',size:9,etag:'"ABC"'}]}))};
+  },head:async()=>({res:{headers:{'content-length':'9','x-oss-meta-sha256':sha256,etag:'"ABC"'}}})},
+ };
+ await bridge.uploadOutputs(j);
+ const output=j.files[0].oss;
+ for(const patch of [
+  {gatewayTaskId:undefined}, {created_at:j.created_at+86400},
+  {outputStorage:{...j.outputStorage,prefix:'unrelated'}},
+  {outputStorage:{...j.outputStorage,bucket:'other-bucket'}},
+  {outputStorage:{...j.outputStorage,region:'oss-cn-beijing'}},
+  ...[undefined,{...output,key:output.key.replace('task_oss_test','task_other')},
+      {...output,key:output.key.replace('001.mp4','002.mp4')},
+      {...output,bucket:'other-bucket'},{...output,region:'oss-cn-beijing'}]
+    .map(oss=>({files:[{...j.files[0],oss}]})),
+ ]){
+  await bridge.save({...j,...patch});
+  assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+ }
+ assert.equal(calls,0);
+ assert.equal(await readFile(join(dir,filename),'utf8'),'reference');
+ await bridge.save(j);
+ assert.equal((await bridge.cleanupMedia()).deleted_files,1);
+ assert.equal(calls,1);
+});
+
 test('OSS client checks remote metadata, uses private streamed PUT and signs public V4 URL',async t=>{
  const {dir,j}=await fixture(t);const requests=[];
  const client={head:async()=>{throw Object.assign(Error('missing'),{status:404});},putStream:async(key,stream,opts)=>{const chunks=[];for await(const c of stream)chunks.push(c);assert.deepEqual(Buffer.concat(chunks),video);requests.push(opts);return {res:{status:200}};}};

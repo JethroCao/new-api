@@ -1,0 +1,96 @@
+# Nexora 视频任务归档
+
+归档随网关运行，默认关闭。原来的成片位置、下载路由和签名刷新方式保持不变。历史导出是只读操作，可独立使用，无需先开启网关归档，也无需补写历史清单。
+
+## OSS 目录
+
+沿用现有私有 Bucket 和 `prod/videos` 前缀。即梦按桥接机受理时间的 UTC 日期定位目录，即使网关登记或视频完成时已经跨日，也使用原目录。其他渠道使用任务提交时间的 UTC 日期。每个任务的目录示例如下。
+
+```text
+prod/videos/2026/12/20/task_example/
+├── outputs/
+│   ├── 001.mp4
+│   └── 002.mp4
+├── inputs/
+│   ├── 001.png
+│   ├── 002.mp3
+│   ├── index.json
+│   └── verified.json
+└── manifest.json
+```
+
+- `outputs/` 沿用原来的成片编号。即梦已经上传至同桶的成片只读复用。其他渠道通过任务制品接口或已有结果地址读取成片并写入新对象。写入禁止覆盖，重试时校验长度和 SHA-256。
+- `inputs/` 按提交顺序保存可识别的参考图、音频和视频。`index.json` 是输入清单。`verified.json` 是即梦本地素材提前清理的可选回执。
+- `manifest.json` 记录任务、提示词、参数、素材和成片索引。缺件会明确标记。清单不会替代下载所需的桥接记录。
+- **不要对整个 `prod/videos/` 设置统一过期或清理规则。** 旧任务和新归档共用成片目录，删除成片会影响原下载。输入素材与成片分别管理保留期，成片至少覆盖需要支持的下载和导出期限。
+
+## 只读导出
+
+在仓库根目录运行。导出端配置下文的 OSS 区域、Bucket、前缀及只读凭据，仅授予必要对象的读取权限。用 `-user` 指定数字用户 ID，同一批任务必须属于同一用户。操作人员应另行确认导出权限。`-user` 是归属校验参数，分组开关只控制新任务采集。
+
+**包含历史任务或跨日期批量导出**时，单独给导出进程注入环境变量 `NEXORA_ARCHIVE_HISTORY_DSN`，使用对网关主库 `tasks` 表仅有 SELECT 权限的账号。支持 MySQL DSN、PostgreSQL 连接 URL 或 SQLite 本地文件 `file:/绝对路径/库名.db`。工具不自动使用网关数据库配置，不做迁移。不要把凭据写入仓库或命令行。
+
+```bash
+go run ./cmd/nexora-archive -user 123 -tasks task_example,task_another -out ./videos.zip
+```
+
+- 导出工具先核实任务 ID 唯一、归属正确、已成功且允许取回，随后定位目录。有清单的任务按清单导出。有数据库时可额外用 `-date` 限制 UTC 日期。
+- 历史即梦任务只有在 OSS 明确返回 `manifest.json` 和 `inputs/index.json` 都不存在时，才允许按原桥接记录导出已有成片。校验 Bucket、日期、任务 ID、文件顺序、数量和完整性。早期 UUID 目录还需与数据库的上游 ID 匹配。旧链接签名可以过期，工具使用只读凭据直接读取对象，不访问过期链接。
+- 历史包包含 `成片.mp4`、可能存在的 `成片2.mp4` 等文件及标记 `archive_mode=video_only` 的 `信息.json`。不会回写 OSS，也不会推测未保存的参考素材或提示词。
+
+**只用 OSS 导出完整归档**时，不配置 `NEXORA_ARCHIVE_HISTORY_DSN`，通过 `-date` 指定目录对应的 UTC 日期。
+
+```bash
+go run ./cmd/nexora-archive -user 123 -date 2026-12-20 -tasks task_example -out ./complete.zip
+```
+
+完整归档按「记录编号_模型」分目录，包含提示词、信息 JSON、按类型编号的参考素材及成片。导出会逐项验证字节数和 SHA-256。权限不足、清单损坏、输入清单仍在等待成片、原记录无法核验、文件缺失或校验失败时，整批停止，不发布部分 ZIP。已有目标文件不会被覆盖。
+
+## 网关配置
+
+主节点按现有迁移流程创建 `nexora_archives` 状态表。启用前确认分组有权留存素材和提示词，各节点使用同一分组范围、Bucket、区域和前缀。示例中的密钥和 Bucket 名由运行环境注入。
+
+```dotenv
+NEXORA_ARCHIVE_ENABLED=false
+NEXORA_ARCHIVE_GROUPS=公司内自用
+NEXORA_ARCHIVE_DIR=/var/lib/nexora/archive
+NEXORA_ARCHIVE_SPOOL_KEY=
+NEXORA_ARCHIVE_REGION=cn-hangzhou
+NEXORA_ARCHIVE_BUCKET=
+NEXORA_ARCHIVE_PREFIX=prod/videos
+NEXORA_ARCHIVE_ACCESS_KEY_ID=
+NEXORA_ARCHIVE_ACCESS_KEY_SECRET=
+NEXORA_ARCHIVE_INTERNAL=false
+```
+
+- 主节点完成迁移后，按需在每台网关设置 `NEXORA_ARCHIVE_ENABLED=true`。分组用英文逗号分隔，精确匹配，忽略通配符。
+- `NEXORA_ARCHIVE_DIR` 为每个进程独占的本地绝对路径，放在发布目录之外，权限 0700。用 `openssl rand -base64 32` 生成节点的暂存密钥，重启后保留，更换前先排空队列。
+- 网关需要读取、创建私有对象及设置私有 ACL 的权限。删除权限限于任务的 `inputs/`，不授予成片删除权限。临时凭据另传 `NEXORA_ARCHIVE_SECURITY_TOKEN`，凭据更新后需重启进程。只在能访问 OSS 内网端点时开启 `NEXORA_ARCHIVE_INTERNAL`。
+- 采集经过异步任务入口的 `POST /v1/videos`、`/v1/video/generations` 和 `/v1/videos/{id}/remix`。其他经过同一入口的原生视频接口，可用 `NEXORA_ARCHIVE_MODELS` 追加模型 ID，英文逗号分隔。只填视频模型。
+- 关闭开关后停止采集和后台处理。再次开启时继续处理未过期的本地队列。关闭开关不会删除 OSS 上的对象。
+
+## 即梦桥接机
+
+原成片上传及下载无需启用提前清理。如需提前清理本地参考素材，在桥接进程设置 `NEXORA_ARCHIVE_DREAMINA_INPUTS=true`。桥接机需要读取对应任务的 `inputs/verified.json`，并对该目录下的编号素材执行 HEAD。无需列举目录或删除 OSS 对象。桥接机使用该任务保存的成片前缀定位回执，无需设置额外归档前缀。
+
+网关在发布完整清单前从 OSS 流式读回每份参考素材，核对实际长度和 SHA-256。缺件或内容改变时记录 `verify_reference` 并重试。校验通过后，网关先写清单，再为即梦写入包含文件名、大小、SHA-256 和 ETag 的回执。
+
+桥接机提前删除本地输入前，先核实成片已就绪、本地素材的数量、顺序和哈希与回执一致，再逐个对照 OSS 当前对象的大小、SHA-256 元数据和 ETag。遇到旧版回执、权限不足、文件缺失或校验不符时，保留本地副本至原定的 4 小时到期时间。回执不触发成片清理。
+
+## 状态与限制
+
+各节点将输入加密暂存，后台上传。主节点通过系统任务 `nexora_archive` 处理成片。可在网关主库按任务 ID 查询。
+
+```sql
+SELECT task_id, status, attempts, last_error, next_attempt
+FROM nexora_archives
+WHERE task_id = 'task_example';
+```
+
+`pending` 等待生成或重试，`complete` 已归档，`failed` 归档失败或缺件，`skipped` 任务不可用或未生成。归档状态独立于生成状态。未入队、过期或尚未上传输入清单的任务可能没有对应行，需同时检查网关归档日志。
+
+- 仅解析已支持的 JSON 和 multipart 字段。远程链接由网关另行下载，源文件若被更换，内容可能不同。私有素材 ID、受限地址或失效链接可能造成缺件。渠道未暴露的额外成片无法恢复。
+- 单个请求体上限 96 MiB，单个远程参考文件 128 MiB，单个网关转存成片 512 MiB，每个任务最多识别 128 份输入和 64 份输出。队列上限 2 GiB，另需预留传输临时文件空间。AES-GCM 加密暂存最多重试 4 小时。超限、队列拥堵或故障时优先保证正常生成，可能跳过归档。
+- 主节点每轮最多检查 100 条记录，成片传输最多尝试 10 次。生成失败时，已写输入清单的任务交给主节点清理。上传中断且没有清单时，暂存队列重试会沿用原 UTC 目录，按输入序号和上传归属标记清理本任务素材。清理不依赖原始链接，不删除其他任务的对象或成片。
+- 本地暂存队列的 4 小时重试期限不变。队列已过期或丢失、缺少可验证的归属、任务长期未终结时，仍需单独核查未登记对象。不要对共用成片目录设置统一过期规则。
+- 清单只写入允许的字段，导出不含请求头、原始请求或源素材链接。提示词会遮盖常见密钥和链接，仍应按用户私有内容管理。

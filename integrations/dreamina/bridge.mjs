@@ -27,6 +27,13 @@ const isTerminalOperation = state => failedOperationStates.has(state) || state =
 const terminal = job => ['completed', 'failed'].includes(job.status);
 // Keep the credit identity even when its persisted contract is damaged.
 const hasCreditBilling = job => Object.hasOwn(job, 'billing') || job.billingMode === 'credits';
+// Admission fixes both the destination and the UTC date, even if a batch
+// finishes after midnight or this bridge has since changed its upload prefix.
+function ossJobDirectory(job) {
+  const date=new Date(job.created_at*1000).toISOString().slice(0,10).replaceAll('-','/');
+  const taskId=/^task_[A-Za-z0-9_-]{1,160}$/.test(job.gatewayTaskId || '') ? job.gatewayTaskId : job.id;
+  return job.outputStorage.prefix+'/'+date+'/'+taskId;
+}
 function fail(message, status = 400, code) { throw Object.assign(new Error(message), { status, code }); }
 function integer(value, min, max) { return Number.isSafeInteger(value) && value >= min && value <= max; }
 // Credential and workspace errors affect the worker, not an individual file.
@@ -411,7 +418,49 @@ export class Bridge {
   cleanupMedia() {
     if(this.mediaCleanup)return this.mediaCleanup;
     if(this.closed)return Promise.resolve({deleted_files:0,deleted_bytes:0,errors:0});
+    // Only the gateway knows which groups opted into archival. Read its
+    // receipt from this bridge's private bucket, never upload inputs here.
+    const verify=process.env.NEXORA_ARCHIVE_DREAMINA_INPUTS==='true' && this.oss?.client && this.config.oss;
+    // Don't let a slow archive prevent the ordinary TTL sweep or shutdown.
+    const checkUntil=Date.now()+15000;
     this.mediaCleanup=removeExpiredMedia({dataDir:this.config.dataDir,
+      inputReceipt:verify ? async job=>{
+        const {bucket,region,prefix}=job.outputStorage;
+        if(this.closed || Date.now()>=checkUntil || job.context!==this.contextKey || job.inputs.length>128 ||
+            bucket!==this.config.oss.bucket || region!==this.config.oss.region ||
+            typeof prefix!=='string' || prefix.length>128 || !/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(prefix) ||
+            !Number.isSafeInteger(job.created_at) || job.created_at<=0 || !job.files?.length)return;
+        const directory=ossJobDirectory(job);
+        for(const [index,file] of job.files.entries()){
+          const expected=directory+'/outputs/'+String(index+1).padStart(3,'0')+'.mp4';
+          if(file.oss?.key!==expected || file.oss.bucket!==bucket || file.oss.region!==region)return;
+        }
+        const inputs=directory+'/inputs/';
+        const timeout=Math.min(2500,checkUntil-Date.now());
+        if(timeout<=0)return;
+        const {content}=await this.oss.client.get(inputs+'verified.json',{headers:{Range:'bytes=0-32768'},timeout});
+        if(!Buffer.isBuffer(content) || content.length>32768)return;
+        const receipt=JSON.parse(content.toString('utf8'));
+        if(receipt?.task_id!==job.gatewayTaskId || !Array.isArray(receipt.sha256) || !Array.isArray(receipt.files) ||
+            receipt.sha256.length!==job.inputs.length || receipt.files.length!==job.inputs.length)return;
+        // Reject old receipts and validate the entire ordered list before using any name in an OSS request.
+        for(const [i,file] of receipt.files.entries()){
+          if(receipt.sha256[i]!==job.inputs[i].sha256 || typeof file?.name!=='string' ||
+              !file.name.startsWith(String(i+1).padStart(3,'0')+'.') ||
+              !/^\d{3}\.(?:jpg|png|webp|gif|avif|heic|wav|mp3|m4a|aac|ogg|flac|mp4|webm|mov|mkv|avi|bin)$/.test(file.name) ||
+              !integer(file.size,1,128*1024*1024) || typeof file.etag!=='string' || !/^"[!#-~]{1,128}"$/.test(file.etag))return;
+        }
+        // The object may have been removed or replaced since the gateway verified its bytes.
+        for(const [i,file] of receipt.files.entries()){
+          const remaining=Math.min(2500,checkUntil-Date.now());
+          if(remaining<=0 || this.closed || this.inFlight.has(job.id))return;
+          const {res}=await this.oss.client.head(inputs+file.name,{timeout:remaining});
+          const headers=res.headers;
+          if(headers.etag!==file.etag || headers['content-length']!==String(file.size) ||
+              headers['x-oss-meta-sha256']!==receipt.sha256[i])return;
+        }
+        if(Date.now()<checkUntil)return receipt;
+      } : undefined,
       loadJobs:async ids=>{
         const jobs=new Map(ids.filter(id=>this.jobs.has(id)).map(id=>[id,this.jobs.get(id)]));
         const missing=ids.filter(id=>!jobs.has(id));
@@ -1739,11 +1788,9 @@ export class Bridge {
       let saved;
       try {
         if (!this.oss) throw Error('OSS unavailable');
-        const date=new Date(job.created_at*1000).toISOString().slice(0,10).replaceAll('-','/');
-        const taskId=/^task_[A-Za-z0-9_-]{1,160}$/.test(job.gatewayTaskId || '') ? job.gatewayTaskId : job.id;
         const suffix=job.request.kind==='image'?{'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}[file.mime]:'mp4';
         if (!suffix) throw Error('Unsupported output format');
-        const key=storage.prefix+'/'+date+'/'+taskId+'/outputs/'+String(index+1).padStart(3,'0')+'.'+suffix;
+        const key=ossJobDirectory(job)+'/outputs/'+String(index+1).padStart(3,'0')+'.'+suffix;
         saved=await this.oss.upload(file,join(this.config.dataDir,file.filename),storage,key);
       } catch {
         // SDK errors can contain credentials/URLs. Expose only a fixed message.

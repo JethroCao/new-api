@@ -161,6 +161,15 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 		}
 		return nil
 	}
+	return fetchTaskMediaHTTP(c.Request.Context(), c, task, descriptor, func(resp *http.Response) error {
+		return writeTaskMediaResponse(c, resp, descriptor)
+	})
+}
+
+// The gateway and archive use the same channel credentials, URL checks and
+// redirect policy. A background fetch has no client range or validators.
+func fetchTaskMediaHTTP(ctx context.Context, c *gin.Context, task *model.Task, descriptor *relaychannel.TaskContentRequest, consume func(*http.Response) error) error {
+	rawURL := strings.TrimSpace(descriptor.URL)
 	if len(rawURL) > 64<<10 {
 		return &taskMediaProxyError{
 			status: http.StatusBadGateway, code: "artifact_request_rejected",
@@ -185,7 +194,10 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 
 	method := strings.ToUpper(strings.TrimSpace(descriptor.Method))
 	if method == "" {
-		method = c.Request.Method
+		method = http.MethodGet
+		if c != nil {
+			method = c.Request.Method
+		}
 	}
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodPost:
@@ -255,7 +267,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 		client = http.DefaultClient
 	}
 
-	req, err := http.NewRequestWithContext(c.Request.Context(), method, parsedURL.String(), bytes.NewReader(descriptor.Body))
+	req, err := http.NewRequestWithContext(ctx, method, parsedURL.String(), bytes.NewReader(descriptor.Body))
 	if err != nil {
 		return &taskMediaProxyError{
 			status: http.StatusInternalServerError, code: "artifact_internal_error",
@@ -270,7 +282,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 	// Range and validators address the media, not a JSON reply carrying it.
 	clientHeaders := map[string]string{}
-	if len(descriptor.ContentPath) == 0 {
+	if c != nil && len(descriptor.ContentPath) == 0 {
 		clientHeaders = taskArtifactClientHeaders(c.Request.Header)
 	}
 	for name, value := range clientHeaders {
@@ -301,9 +313,14 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 		}
 	}
 	defer resp.Body.Close()
+	return consume(resp)
+}
 
+func writeTaskMediaResponse(c *gin.Context, resp *http.Response, descriptor *relaychannel.TaskContentRequest) error {
 	if len(descriptor.ContentPath) > 0 && resp.StatusCode == http.StatusOK {
-		return writeTaskMediaContentPath(c, resp.Body, descriptor)
+		return readTaskMediaContentPath(resp.Body, descriptor, func(mimeType, payload string) error {
+			return writeTaskMediaBase64(c, mimeType, payload)
+		})
 	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified, http.StatusRequestedRangeNotSatisfiable:
@@ -350,12 +367,12 @@ type taskMediaHTTPResult struct {
 	err      error
 }
 
-// writeTaskMediaContentPath answers with an artifact the upstream delivers
+// readTaskMediaContentPath reads an artifact the upstream delivers
 // inside a long-running operation: the base64 string at the descriptor's
 // ContentPath of the JSON reply. An operation that failed is an upstream
 // error, one not yet done is not ready, and one without the string, expired
 // or written to storage instead, no longer has the content.
-func writeTaskMediaContentPath(c *gin.Context, body io.Reader, descriptor *relaychannel.TaskContentRequest) error {
+func readTaskMediaContentPath(body io.Reader, descriptor *relaychannel.TaskContentRequest, consume func(mimeType, payload string) error) error {
 	limitMB := constant.MaxFileDownloadMB
 	if limitMB <= 0 {
 		limitMB = 64
@@ -424,7 +441,7 @@ func writeTaskMediaContentPath(c *gin.Context, body io.Reader, descriptor *relay
 			message: "Artifact content is no longer available",
 		}
 	}
-	if err := writeTaskMediaBase64(c, descriptor.MimeType, content.Str); err != nil {
+	if err := consume(descriptor.MimeType, content.Str); err != nil {
 		return &taskMediaProxyError{
 			status: http.StatusBadGateway, code: "artifact_upstream_error",
 			message: "Failed to decode artifact content", err: err,
@@ -586,7 +603,22 @@ func normalizeTaskMediaHost(scheme, host string) string {
 }
 
 func isSelfTaskMediaURL(c *gin.Context, target *url.URL) bool {
-	if c == nil || target == nil || !isTaskMediaProxyPath(target.Path) {
+	if target == nil {
+		return false
+	}
+	if c == nil {
+		// Background downloads have no incoming Host header. Check the
+		// configured public origins, including any deployment path prefix.
+		for _, address := range []string{system_setting.ServerAddress, system_setting.TaskPublicAddress} {
+			base, err := url.Parse(address)
+			if err == nil && sameTaskMediaOrigin(base, target) &&
+				isTaskMediaProxyPath(strings.TrimPrefix(target.Path, strings.TrimRight(base.Path, "/"))) {
+				return true
+			}
+		}
+		return false
+	}
+	if !isTaskMediaProxyPath(target.Path) {
 		return false
 	}
 	targetHost := normalizeTaskMediaHost(target.Scheme, target.Host)
@@ -677,23 +709,37 @@ func writeTaskMediaProxyError(c *gin.Context, err error) {
 }
 
 func writeVideoDataURL(c *gin.Context, dataURL string) error {
+	return readTaskMediaDataURL(dataURL, func(mimeType, payload string) error {
+		return writeTaskMediaBase64(c, mimeType, payload)
+	})
+}
+
+func readTaskMediaDataURL(dataURL string, consume func(mimeType, payload string) error) error {
 	if len(dataURL) > taskMediaDataURLMaxEncodedBytes {
 		return errTaskMediaRequestRejected
 	}
-	parts := strings.SplitN(dataURL, ",", 2)
-	if len(parts) != 2 {
+	header, payload, ok := strings.Cut(dataURL, ",")
+	if !ok {
 		return fmt.Errorf("invalid data url")
 	}
 
-	header := parts[0]
-	payload := parts[1]
 	if !strings.HasPrefix(header, "data:") || !strings.Contains(header, ";base64") {
 		return fmt.Errorf("unsupported data url")
 	}
 
 	mimeType := strings.TrimPrefix(header, "data:")
 	mimeType = strings.TrimSuffix(mimeType, ";base64")
-	return writeTaskMediaBase64(c, mimeType, payload)
+	return consume(mimeType, payload)
+}
+
+func taskMediaDecoder(payload string) (io.Reader, int64, error) {
+	for _, candidate := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		decodedLength, err := candidate.ValidateString(payload)
+		if err == nil {
+			return base64.NewDecoder(candidate, strings.NewReader(payload)), int64(decodedLength), nil
+		}
+	}
+	return nil, 0, fmt.Errorf("invalid base64 data")
 }
 
 // writeTaskMediaBase64 answers with media the upstream delivered as base64,
@@ -707,18 +753,9 @@ func writeTaskMediaBase64(c *gin.Context, mimeType, payload string) error {
 		return fmt.Errorf("invalid data url media type")
 	}
 
-	var encoding *base64.Encoding
-	var contentLength int64
-	for _, candidate := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-		decodedLength, err := candidate.ValidateString(payload)
-		if err == nil {
-			encoding = candidate
-			contentLength = int64(decodedLength)
-			break
-		}
-	}
-	if encoding == nil {
-		return fmt.Errorf("invalid base64 data")
+	decoded, contentLength, err := taskMediaDecoder(payload)
+	if err != nil {
+		return err
 	}
 
 	c.Writer.Header().Set("Content-Type", mimeType)
@@ -728,6 +765,6 @@ func writeTaskMediaBase64(c *gin.Context, mimeType, payload string) error {
 	if c.Request.Method == http.MethodHead {
 		return nil
 	}
-	_, err := io.Copy(c.Writer, base64.NewDecoder(encoding, strings.NewReader(payload)))
+	_, err = io.Copy(c.Writer, decoded)
 	return err
 }

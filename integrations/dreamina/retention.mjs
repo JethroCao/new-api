@@ -20,7 +20,21 @@ export function mediaDeadlines(job){
  }
  return deadlines;
 }
-export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.now(),onError=()=>{},remove=unlink}){
+async function inputsArchived(job,inputReceipt){
+ if(job.status!=='completed'||job.request.kind!=='video'||job.outputStorage?.status!=='ready'||
+    !/^task_[A-Za-z0-9_-]{1,160}$/.test(job.gatewayTaskId||'')||!job.inputs?.length||
+    !job.inputs.every((input,i)=>input?.uploaded===true&&/^[a-f0-9]{64}$/.test(input.sha256)&&
+     input.filename?.startsWith(job.id+'-input-'+i+'.')))return false;
+ try{
+  const receipt=await inputReceipt(job);
+  return receipt?.task_id===job.gatewayTaskId && Array.isArray(receipt.sha256) &&
+   receipt.sha256.length===job.inputs.length && job.inputs.every((input,i)=>input.sha256===receipt.sha256[i]);
+ }catch{
+  // Missing, unreadable and invalid receipts keep the existing local TTL.
+  return false;
+ }
+}
+export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.now(),onError=()=>{},remove=unlink,inputReceipt}){
  const groups=new Map();
  for(const entry of await readdir(dataDir,{withFileTypes:true})){
   if(!entry.isFile())continue; // Never follow symlinks or enter credential/recovery directories.
@@ -37,6 +51,7 @@ export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.n
    if(!deadlines.input_expires_at)continue;
    // Failed outputs and partial downloads keep their original recovery window.
    const recoveryExpires=timestamp(job.completed_at)?job.completed_at+MEDIA_RETENTION_SECONDS:undefined;
+   let archived;
    for(const name of groups.get(id)){
     const input=(job.inputs||[]).some(f=>f.filename===name);
     const output=(job.files||[]).find(f=>f.filename===name);
@@ -47,7 +62,13 @@ export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.n
      expires=deadlines.local_content_expires_at;
     }else if(output)expires=deadlines.content_expires_at || recoveryExpires;
     else if(partial)expires=recoveryExpires;
-    else if(input)expires=deadlines.input_expires_at;
+    else if(input){
+     expires=deadlines.input_expires_at;
+     if(inputReceipt && now<expires*1000 && !isBusy(id)){
+      archived??=await inputsArchived(job,inputReceipt);
+      if(archived)expires=timestamp(job.completed_at);
+     }
+    }
     if(!expires||now<expires*1000||isBusy(id))continue;
     try{
      const path=join(dataDir,name),info=await lstat(path);if(!info.isFile())continue;
