@@ -155,8 +155,8 @@ func (r *archiveRequest) commit(task *model.Task) {
 	}
 }
 
-// Every node owns its local spool. Hand off to the shared database only after
-// the input objects and their ordered manifest are durably stored.
+// Each node hands off a complete input index or a possible partial upload
+// left by a failed task. Never retry or delete the latter's OSS objects.
 func (a *videoArchive) upload(ctx context.Context, c archive.Capture) error {
 	if !a.groups[c.Group] {
 		return nil
@@ -185,10 +185,10 @@ func (a *videoArchive) upload(ctx context.Context, c archive.Capture) error {
 		if !c.Replay {
 			return nil
 		}
-		indexed, err := a.store.RecoverFailedInputs(ctx, c)
-		if err != nil || !indexed {
-			return err
-		}
+		// A previous PUT may have succeeded even if no acknowledgement
+		// reached us. Record the original path without probing or mutating it.
+		entry.Status = model.NexoraArchiveCleanupPending
+		entry.LastError = "upload_interrupted"
 		return model.CreateNexoraArchive(ctx, &entry)
 	}
 	input, err := archive.ParseInput(c.ContentType, c.Body, archive.MaxCaptureBody)
@@ -287,7 +287,7 @@ func (a *videoArchive) process(ctx context.Context, item model.NexoraArchive) er
 	if task == nil || !a.groups[task.Group] {
 		return model.UpdateNexoraArchive(ctx, item, model.NexoraArchiveSkipped, item.Attempts, 0, "task_unavailable")
 	}
-	if task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure {
+	if task.ResultRetrievable() && task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure {
 		return model.UpdateNexoraArchive(ctx, item, model.NexoraArchivePending, item.Attempts, time.Now().Unix()+30, "")
 	}
 	pass, cancel := context.WithTimeout(ctx, 4*time.Minute)
@@ -316,18 +316,20 @@ func (a *videoArchive) finish(ctx context.Context, task *model.Task, inputKey st
 	if err != nil || inputKey != root+"inputs/index.json" {
 		return model.NexoraArchiveFailed, "invalid_scope", nil
 	}
+	// Never open or modify a failed task's objects. Its index can be missing,
+	// unreadable or already replaced, just like any of the numbered inputs.
+	if !task.ResultRetrievable() {
+		return model.NexoraArchiveCleanupPending, "result_discarded", nil
+	}
+	if task.Status == model.TaskStatusFailure {
+		return model.NexoraArchiveCleanupPending, "not_generated", nil
+	}
 	m, err := a.store.LoadInput(ctx, task.UserId, task.TaskID, day)
 	if err != nil {
 		return "", "read_input", err
 	}
 	if m.ID != task.ID || m.ChannelID != task.ChannelId {
 		return model.NexoraArchiveFailed, "invalid_scope", nil
-	}
-	if task.Status == model.TaskStatusFailure || !task.ResultRetrievable() {
-		if err = a.store.RemoveInputs(ctx, m); err != nil {
-			return "", "cleanup", err
-		}
-		return model.NexoraArchiveSkipped, "not_generated", nil
 	}
 	m.Finished = task.FinishTime
 	delivery, err := a.store.DeliveryForTask(task)

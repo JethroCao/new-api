@@ -60,7 +60,6 @@ func (b memoryBucket) GetObjectDetailedMeta(key string, _ ...oss.Option) (http.H
 	}
 	return h, nil
 }
-func (b memoryBucket) DeleteObject(key string, _ ...oss.Option) error { delete(b, key); return nil }
 
 func TestPrivateArchiveObjects(t *testing.T) {
 	s := newTestStore(t)
@@ -95,9 +94,7 @@ func TestPrivateArchiveObjects(t *testing.T) {
 	require.Error(t, err)
 	m.Materials[0].Object.Key = "another/user"
 	require.Error(t, s.WriteInput(ctx, m))
-	require.Error(t, s.RemoveInputs(ctx, m))
-	require.NoError(t, s.RemoveInputs(ctx, got))
-	assert.NotContains(t, s.Bucket.(memoryBucket), key)
+	assert.Equal(t, []byte("abcd"), s.Bucket.(memoryBucket)[key])
 }
 func TestDreaminaArchiveScope(t *testing.T) {
 	s := newTestStore(t)

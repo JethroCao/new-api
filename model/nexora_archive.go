@@ -12,10 +12,13 @@ const (
 	NexoraArchiveComplete = "complete"
 	NexoraArchiveFailed   = "failed"
 	NexoraArchiveSkipped  = "skipped"
+	// Terminal for the scheduler. The input directory needs manual review.
+	NexoraArchiveCleanupPending = "cleanup_pending"
 )
 
 // NexoraArchive tracks one task's archive independently of the generation
-// status. Only the private input manifest's object key is stored here.
+// status. InputKey is the expected private index path. An interrupted upload
+// may have left numbered inputs without writing the index itself.
 type NexoraArchive struct {
 	ID          int64  `gorm:"primaryKey;index:,composite:due,priority:3"`
 	TaskRowID   int64  `gorm:"not null;uniqueIndex"`
@@ -37,7 +40,9 @@ func CreateNexoraArchive(ctx context.Context, item *NexoraArchive) error {
 	if item == nil || item.TaskRowID <= 0 || item.TaskID == "" || item.UserID <= 0 || item.ChannelID <= 0 || item.InputKey == "" {
 		return errors.New("invalid archive task or input manifest")
 	}
-	item.Status = NexoraArchivePending
+	if item.Status != NexoraArchiveCleanupPending {
+		item.Status = NexoraArchivePending
+	}
 	return DB.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "task_row_id"}},
 		DoNothing: true,
@@ -72,7 +77,7 @@ func NexoraArchiveTask(ctx context.Context, item NexoraArchive) (*Task, error) {
 // reason is a fixed diagnostic code, never a raw URL or provider response.
 func UpdateNexoraArchive(ctx context.Context, item NexoraArchive, status string, attempts int, nextAttempt int64, reason string) error {
 	switch status {
-	case NexoraArchivePending, NexoraArchiveComplete, NexoraArchiveFailed, NexoraArchiveSkipped:
+	case NexoraArchivePending, NexoraArchiveComplete, NexoraArchiveFailed, NexoraArchiveSkipped, NexoraArchiveCleanupPending:
 	default:
 		return errors.New("invalid archive status")
 	}

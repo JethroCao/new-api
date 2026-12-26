@@ -965,8 +965,14 @@ func TestArchiveReferenceAlwaysBlocksPrivateHosts(t *testing.T) {
 	}
 }
 
-// Exercise the real OSS client against an isolated HTTP fixture, including
-// the HEAD metadata check that gates early deletion of bridge inputs.
+// Allow tests to simulate a concurrent writer without giving the archive
+// client permission to delete or overwrite an object.
+type localArchiveBucket struct {
+	archive.Bucket
+	replace func(t *testing.T, key string, body []byte, keepHash bool)
+}
+
+// Exercise the real OSS client against an isolated HTTP fixture.
 func localArchiveStore(t *testing.T) *archive.Store {
 	t.Helper()
 	type stored struct {
@@ -979,7 +985,7 @@ func localArchiveStore(t *testing.T) *archive.Store {
 		mu.Lock()
 		defer mu.Unlock()
 		assert.True(t, strings.HasPrefix(r.Header.Get("Authorization"), "OSS4-HMAC-SHA256 "))
-		key := r.URL.Path
+		key := strings.TrimPrefix(r.URL.Path, "/nexora-test/")
 		obj, found := objects[key]
 		switch r.Method {
 		case http.MethodPut:
@@ -1010,9 +1016,6 @@ func localArchiveStore(t *testing.T) *archive.Store {
 			if r.Method == http.MethodGet {
 				_, _ = w.Write(obj.data)
 			}
-		case http.MethodDelete:
-			delete(objects, key)
-			w.WriteHeader(204)
 		default:
 			t.Errorf("unexpected archive request %s", r.Method)
 		}
@@ -1022,7 +1025,24 @@ func localArchiveStore(t *testing.T) *archive.Store {
 	require.NoError(t, err)
 	bucket, err := cli.Bucket("nexora-test")
 	require.NoError(t, err)
-	return &archive.Store{Bucket: bucket, Name: "nexora-test", Region: "cn-hangzhou", Prefix: "prod/videos", TempDir: t.TempDir()}
+	fixture := &localArchiveBucket{Bucket: bucket}
+	fixture.replace = func(t *testing.T, key string, body []byte, keepHash bool) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		obj, ok := objects[key]
+		require.True(t, ok, key)
+		if body == nil {
+			delete(objects, key)
+			return
+		}
+		obj.data = body
+		if !keepHash {
+			obj.hash = fmt.Sprintf("%x", sha256.Sum256(body))
+		}
+		objects[key] = obj
+	}
+	return &archive.Store{Bucket: fixture, Name: "nexora-test", Region: "cn-hangzhou", Prefix: "prod/videos", TempDir: t.TempDir()}
 }
 
 func TestNexoraArchiveSubmissionThroughExport(t *testing.T) {
@@ -1110,11 +1130,7 @@ func TestNexoraArchiveSubmissionThroughExport(t *testing.T) {
 }
 
 func TestNexoraArchiveInputRecovery(t *testing.T) {
-	testArchiveInputRecovery(t, localArchiveStore(t))
-}
-
-func testArchiveInputRecovery(t *testing.T, store *archive.Store) {
-	t.Helper()
+	store := localArchiveStore(t)
 	old := model.DB
 	t.Cleanup(func() { model.DB = old })
 	model.DB, _ = openTaskDialectDatabase(t, &model.Task{}, &model.NexoraArchive{})
@@ -1144,6 +1160,9 @@ func testArchiveInputRecovery(t *testing.T, store *archive.Store) {
 			assert.Equal(t, video, retained)
 		})
 	}
+	due, err := model.PendingNexoraArchives(t.Context(), 1<<62, 100)
+	require.NoError(t, err)
+	assert.Empty(t, due)
 }
 
 func testInterruptedArchive(t *testing.T, a *videoArchive, task *model.Task, c archive.Capture, root, scenario string) {
@@ -1166,46 +1185,41 @@ func testInterruptedArchive(t *testing.T, a *videoArchive, task *model.Task, c a
 		require.ErrorIs(t, a.upload(ctx, c), io.ErrUnexpectedEOF)
 	}
 	fail.stop = ""
-	_, err := store.Inspect(ctx, first)
+	original, err := store.Inspect(ctx, first)
 	require.NoError(t, err)
 	task.Status = model.TaskStatusFailure
 	task.SetData(map[string]any{"status": "failed"})
 	require.NoError(t, model.DB.Save(task).Error)
 	c.Replay = true
 	if scenario == "foreign_input" {
-		require.NoError(t, store.Bucket.DeleteObject(second))
-	}
-	var other archive.Object
-	if scenario != "lost_index_ack" {
-		// An unrelated replacement or conflicting object must survive.
-		other, err = store.Save(ctx, second, "image/png", strings.NewReader("unrelated"), 16)
-		require.NoError(t, err)
+		fail.Bucket.(*localArchiveBucket).replace(t, second, []byte("unrelated"), false)
 	}
 	if !indexed {
-		fail.blockDelete = first
-		require.ErrorIs(t, a.upload(ctx, c), io.ErrClosedPipe)
-		fail.blockDelete = ""
-	}
-	require.NoError(t, a.upload(ctx, c))
-	require.NoError(t, a.upload(ctx, c))
-	if indexed {
-		var item model.NexoraArchive
-		require.NoError(t, model.DB.Where("task_row_id = ?", task.ID).First(&item).Error)
-		require.NoError(t, a.process(ctx, item))
-		require.NoError(t, model.DB.First(&item, item.ID).Error)
-		assert.Equal(t, model.NexoraArchiveSkipped, item.Status)
-	}
-	remaining, err := store.Inspect(ctx, second)
-	if other.Key != "" {
+		_, err = store.Save(ctx, second, "image/png", strings.NewReader("unrelated"), 16)
 		require.NoError(t, err)
-		assert.Equal(t, other, remaining)
+	}
+	other, err := store.Inspect(ctx, second)
+	require.NoError(t, err)
+	require.NoError(t, a.upload(ctx, c))
+	require.NoError(t, a.upload(ctx, c))
+	var item model.NexoraArchive
+	require.NoError(t, model.DB.Where("task_row_id = ?", task.ID).First(&item).Error)
+	assert.Equal(t, model.NexoraArchiveCleanupPending, item.Status)
+	assert.Equal(t, "upload_interrupted", item.LastError)
+	assert.Equal(t, root+"inputs/index.json", item.InputKey)
+	assert.Zero(t, item.NextAttempt)
+	remaining, err := store.Inspect(ctx, second)
+	require.NoError(t, err)
+	assert.Equal(t, other, remaining)
+	remaining, err = store.Inspect(ctx, first)
+	require.NoError(t, err)
+	assert.Equal(t, original, remaining)
+	_, err = store.LoadInput(ctx, task.UserId, task.TaskID, c.Day)
+	if indexed {
+		require.NoError(t, err)
 	} else {
 		require.Error(t, err)
 	}
-	_, err = store.Inspect(ctx, first)
-	require.Error(t, err)
-	_, err = store.LoadInput(ctx, task.UserId, task.TaskID, c.Day)
-	require.Error(t, err)
 }
 
 func testChangedReference(t *testing.T, a *videoArchive, task *model.Task, c archive.Capture, root, scenario string, created int64) {
@@ -1213,15 +1227,11 @@ func testChangedReference(t *testing.T, a *videoArchive, task *model.Task, c arc
 	store, ctx := a.store, t.Context()
 	first, marker := root+"inputs/001.png", root+"inputs/verified.json"
 	require.NoError(t, a.upload(ctx, c))
-	input, err := store.LoadInput(ctx, task.UserId, task.TaskID, c.Day)
-	require.NoError(t, err)
-	require.NoError(t, store.Bucket.DeleteObject(first))
-	if scenario != "missing" {
-		digest := fmt.Sprintf("%x", sha256.Sum256([]byte("other")))
-		if scenario == "copied_metadata" {
-			digest = input.Materials[0].Object.SHA256
-		}
-		require.NoError(t, store.Bucket.PutObject(first, strings.NewReader("other"), oss.ObjectACL(oss.ACLPrivate), oss.ForbidOverWrite(true), oss.ContentType("image/png"), oss.Meta("sha256", digest)))
+	fixture := store.Bucket.(*localArchiveBucket)
+	if scenario == "missing" {
+		fixture.replace(t, first, nil, false)
+	} else {
+		fixture.replace(t, first, []byte("other"), scenario == "copied_metadata")
 	}
 	task.Status = model.TaskStatusSuccess
 	task.FinishTime = created + 60
@@ -1234,12 +1244,12 @@ func testChangedReference(t *testing.T, a *videoArchive, task *model.Task, c arc
 	assert.Equal(t, model.NexoraArchivePending, item.Status)
 	assert.Equal(t, "verify_reference", item.LastError)
 	assert.Positive(t, item.NextAttempt)
-	_, err = store.Inspect(ctx, marker)
+	_, err := store.Inspect(ctx, marker)
 	require.Error(t, err)
 	_, err = store.Load(ctx, task.UserId, task.TaskID, c.Day)
 	require.Error(t, err)
 	if scenario != "missing" {
-		require.NoError(t, store.Bucket.DeleteObject(first))
+		fixture.replace(t, first, nil, false)
 	}
 	_, err = store.SaveReference(ctx, c, 1, "image/png", strings.NewReader("image"), 16)
 	require.NoError(t, err)
@@ -1252,7 +1262,7 @@ func testChangedReference(t *testing.T, a *videoArchive, task *model.Task, c arc
 
 type archiveUploadFault struct {
 	archive.Bucket
-	stop, blockDelete string
+	stop string
 }
 
 func (b *archiveUploadFault) PutObject(key string, body io.Reader, opts ...oss.Option) error {
@@ -1267,13 +1277,6 @@ func (b *archiveUploadFault) PutObject(key string, body io.Reader, opts ...oss.O
 	return io.ErrUnexpectedEOF
 }
 
-func (b *archiveUploadFault) DeleteObject(key string, opts ...oss.Option) error {
-	if key == b.blockDelete {
-		return io.ErrClosedPipe
-	}
-	return b.Bucket.DeleteObject(key, opts...)
-}
-
 func TestNexoraArchiveTerminalStates(t *testing.T) {
 	old := model.DB
 	t.Cleanup(func() { model.DB = old })
@@ -1285,7 +1288,9 @@ func TestNexoraArchiveTerminalStates(t *testing.T) {
 	}{
 		{"retry", "data:image/png;base64,aW1hZ2U=", model.NexoraArchiveComplete, ""},
 		{"replay", "http://127.0.0.1/expired", model.NexoraArchiveComplete, ""},
-		{"failed", "data:image/png;base64,aW1hZ2U=", model.NexoraArchiveSkipped, "not_generated"},
+		{"failed", "data:image/png;base64,aW1hZ2U=", model.NexoraArchiveCleanupPending, "not_generated"},
+		{"replaced_index", "data:image/png;base64,aW1hZ2U=", model.NexoraArchiveCleanupPending, "not_generated"},
+		{"discarded", "data:image/png;base64,aW1hZ2U=", model.NexoraArchiveCleanupPending, "result_discarded"},
 		{"restricted", "http://127.0.0.1/input.png", model.NexoraArchiveFailed, "incomplete_references"},
 		{"private", "asset://privateImage", model.NexoraArchiveFailed, "incomplete_references"},
 	} {
@@ -1312,9 +1317,15 @@ func TestNexoraArchiveTerminalStates(t *testing.T) {
 			m, err := a.store.LoadInput(ctx, task.UserId, task.TaskID, day)
 			require.NoError(t, err)
 			require.Len(t, m.Materials, 1)
-			if tc.name == "failed" {
+			switch tc.name {
+			case "failed", "replaced_index":
 				task.Status = model.TaskStatusFailure
-			} else {
+				if tc.name == "replaced_index" {
+					a.store.Bucket.(*localArchiveBucket).replace(t, item.InputKey, []byte("another upload"), false)
+				}
+			case "discarded":
+				task.PrivateData.ResultDiscarded = true
+			default:
 				task.Status = model.TaskStatusSuccess
 			}
 			require.NoError(t, model.DB.Save(task).Error)
@@ -1353,11 +1364,27 @@ func TestNexoraArchiveTerminalStates(t *testing.T) {
 			if tc.status != model.NexoraArchiveComplete {
 				require.Error(t, err)
 				require.Error(t, a.store.Export(ctx, task.UserId, []string{task.TaskID}, filepath.Join(t.TempDir(), "incomplete.zip"), archive.ExportOptions{Day: day}))
-				if tc.name == "failed" {
-					_, err = a.store.Inspect(ctx, m.Materials[0].Object.Key)
-					require.Error(t, err)
-					_, err = a.store.LoadInput(ctx, task.UserId, task.TaskID, day)
-					require.Error(t, err)
+				if tc.status == model.NexoraArchiveCleanupPending {
+					// A late spool replay must not reopen the task or change its reason.
+					c.Day, c.Replay = day, true
+					require.NoError(t, a.upload(ctx, c))
+					require.NoError(t, model.DB.First(&item, item.ID).Error)
+					require.Equal(t, tc.status, item.Status)
+					assert.Equal(t, tc.reason, item.LastError)
+					assert.Zero(t, item.NextAttempt)
+					assert.Zero(t, item.Attempts)
+					obj, err := a.store.Inspect(ctx, m.Materials[0].Object.Key)
+					require.NoError(t, err)
+					assert.Equal(t, m.Materials[0].Object, obj)
+					if tc.name == "replaced_index" {
+						index, err := a.store.Inspect(ctx, item.InputKey)
+						require.NoError(t, err)
+						assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte("another upload"))), index.SHA256)
+					} else {
+						retained, err := a.store.LoadInput(ctx, task.UserId, task.TaskID, day)
+						require.NoError(t, err)
+						assert.Equal(t, m, retained)
+					}
 				}
 				return
 			}

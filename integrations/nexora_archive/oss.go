@@ -57,11 +57,12 @@ func (s *Store) copyVerifiedObject(ctx context.Context, obj Object, dst io.Write
 
 // The OSS connection is restricted to the configured bucket and region.
 // Request data must never provide an endpoint, credential, or bucket name.
+// Keep this interface append-only. A key can change between HEAD and DELETE,
+// and OSS does not enforce If-Match on a versionless delete.
 type Bucket interface {
 	PutObject(string, io.Reader, ...oss.Option) error
 	GetObject(string, ...oss.Option) (io.ReadCloser, error)
 	GetObjectDetailedMeta(string, ...oss.Option) (http.Header, error)
-	DeleteObject(string, ...oss.Option) error
 }
 
 type Store struct {

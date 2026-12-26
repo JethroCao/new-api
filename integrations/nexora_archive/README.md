@@ -65,7 +65,7 @@ NEXORA_ARCHIVE_INTERNAL=false
 
 - 主节点完成迁移后，按需在每台网关设置 `NEXORA_ARCHIVE_ENABLED=true`。分组用英文逗号分隔，精确匹配，忽略通配符。
 - `NEXORA_ARCHIVE_DIR` 为每个进程独占的本地绝对路径，放在发布目录之外，权限 0700。用 `openssl rand -base64 32` 生成节点的暂存密钥，重启后保留，更换前先排空队列。
-- 网关需要读取、创建私有对象及设置私有 ACL 的权限。删除权限限于任务的 `inputs/`，不授予成片删除权限。临时凭据另传 `NEXORA_ARCHIVE_SECURITY_TOKEN`，凭据更新后需重启进程。只在能访问 OSS 内网端点时开启 `NEXORA_ARCHIVE_INTERNAL`。
+- 网关只需读取、创建私有对象及设置私有 ACL 的权限，无需授予任何 OSS 删除权限。临时凭据另传 `NEXORA_ARCHIVE_SECURITY_TOKEN`，凭据更新后需重启进程。只在能访问 OSS 内网端点时开启 `NEXORA_ARCHIVE_INTERNAL`。
 - 采集经过异步任务入口的 `POST /v1/videos`、`/v1/video/generations` 和 `/v1/videos/{id}/remix`。其他经过同一入口的原生视频接口，可用 `NEXORA_ARCHIVE_MODELS` 追加模型 ID，英文逗号分隔。只填视频模型。
 - 关闭开关后停止采集和后台处理。再次开启时继续处理未过期的本地队列。关闭开关不会删除 OSS 上的对象。
 
@@ -87,10 +87,19 @@ FROM nexora_archives
 WHERE task_id = 'task_example';
 ```
 
-`pending` 等待生成或重试，`complete` 已归档，`failed` 归档失败或缺件，`skipped` 任务不可用或未生成。归档状态独立于生成状态。未入队、过期或尚未上传输入清单的任务可能没有对应行，需同时检查网关归档日志。
+`pending` 等待生成或重试，`complete` 已归档，`failed` 归档失败或缺件，`skipped` 任务不可用，`cleanup_pending` 保留对象待人工核查。归档状态独立于生成状态。未入队、过期或尚未上传输入清单的任务可能没有对应行，需同时检查网关归档日志。
+
+**归档程序不会自动删除 OSS 对象。** 已登记的任务生成失败（`not_generated`）或结果被丢弃（`result_discarded`）时，主节点保留参考素材和输入清单，标记为 `cleanup_pending`，停止调度。上传中断后回放时若任务已失败或结果被丢弃，则沿用原 UTC 目录登记 `upload_interrupted`。此时可能只有部分素材，甚至没有任何对象。`input_key` 只记录预期的清单路径，不能凭路径判定现存文件的归属。
+
+```sql
+SELECT task_id, input_key, last_error, updated_at
+FROM nexora_archives
+WHERE status = 'cleanup_pending'
+ORDER BY updated_at DESC;
+```
 
 - 仅解析已支持的 JSON 和 multipart 字段。远程链接由网关另行下载，源文件若被更换，内容可能不同。私有素材 ID、受限地址或失效链接可能造成缺件。渠道未暴露的额外成片无法恢复。
 - 单个请求体上限 96 MiB，单个远程参考文件 128 MiB，单个网关转存成片 512 MiB，每个任务最多识别 128 份输入和 64 份输出。队列上限 2 GiB，另需预留传输临时文件空间。AES-GCM 加密暂存最多重试 4 小时。超限、队列拥堵或故障时优先保证正常生成，可能跳过归档。
-- 主节点每轮最多检查 100 条记录，成片传输最多尝试 10 次。生成失败时，已写输入清单的任务交给主节点清理。上传中断且没有清单时，暂存队列重试会沿用原 UTC 目录，按输入序号和上传归属标记清理本任务素材。清理不依赖原始链接，不删除其他任务的对象或成片。
+- 主节点每轮最多检查 100 条待处理记录，成片传输最多尝试 10 次。
 - 本地暂存队列的 4 小时重试期限不变。队列已过期或丢失、缺少可验证的归属、任务长期未终结时，仍需单独核查未登记对象。不要对共用成片目录设置统一过期规则。
 - 清单只写入允许的字段，导出不含请求头、原始请求或源素材链接。提示词会遮盖常见密钥和链接，仍应按用户私有内容管理。

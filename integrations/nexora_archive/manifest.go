@@ -62,57 +62,6 @@ func (s *Store) SaveReference(ctx context.Context, c Capture, index int, mime st
 	return s.save(ctx, key, mime, body, limit, c.inputOwner())
 }
 
-// RecoverFailedInputs returns true if a durable index needs to be handed to
-// the normal cleanup worker. Without an index, only remove this capture's own
-// numbered inputs. Never list a prefix, fetch a source URL or touch outputs.
-func (s *Store) RecoverFailedInputs(ctx context.Context, c Capture) (bool, error) {
-	root, err := s.Root(c.Day, c.TaskID)
-	if err != nil || !c.Replay || c.ID <= 0 || c.UserID <= 0 || c.ChannelID <= 0 {
-		return false, errManifest
-	}
-	if _, err := s.Load(ctx, c.UserID, c.TaskID, c.Day); !missingKey(err) {
-		// A completed archive is immutable. Access errors must never be
-		// interpreted as a missing manifest.
-		return false, err
-	}
-	m, err := s.LoadInput(ctx, c.UserID, c.TaskID, c.Day)
-	if err == nil {
-		if m.ID != c.ID || m.ChannelID != c.ChannelID {
-			return false, errManifest
-		}
-		return true, nil
-	}
-	if !missingKey(err) {
-		return false, err
-	}
-	input, err := ParseInput(c.ContentType, c.Body, MaxCaptureBody)
-	if err != nil {
-		// Parsing precedes the first upload. There is nothing to remove.
-		return false, nil
-	}
-	for i, ref := range input.References {
-		if ref.AssetID != "" {
-			continue
-		}
-		key := MediaKey(root, "inputs", i+1, ref.MIME)
-		if ref.URL != "" || ref.MIME == "" || ref.MIME == "application/octet-stream" {
-			// The response Content-Type may differ from the URL extension.
-			obj, err := s.ResumeReference(ctx, c, i+1, ref.Kind)
-			if err != nil {
-				return false, err
-			}
-			if obj.Key == "" {
-				continue
-			}
-			key = obj.Key
-		}
-		if err := s.removeReference(ctx, c.inputOwner(), Object{Key: key}); err != nil {
-			return false, err
-		}
-	}
-	return false, nil
-}
-
 // Unlike a GET, a failed HEAD may carry no XML error code.
 func missingObjectHeader(err error) bool {
 	var e oss.ServiceError
@@ -268,45 +217,4 @@ func (s *Store) readManifest(ctx context.Context, userID int, taskID, day string
 		return Manifest{}, errManifest
 	}
 	return m, nil
-}
-
-// Without an index only the original upload owner can authorize deletion.
-// Older indexed inputs without the ownership header must match their digest.
-func (s *Store) removeReference(ctx context.Context, owner string, ref Object) error {
-	headers, err := s.Bucket.GetObjectDetailedMeta(ref.Key, oss.WithContext(ctx))
-	if missingObjectHeader(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	storedOwner := headers.Get("X-Oss-Meta-Archive-Owner")
-	if storedOwner != owner && (storedOwner != "" || ref.SHA256 == "") {
-		return nil
-	}
-	if ref.SHA256 != "" && (headers.Get("X-Oss-Meta-Sha256") != ref.SHA256 || headers.Get("Content-Length") != fmt.Sprint(ref.Size)) {
-		return nil
-	}
-	etag := headers.Get("ETag")
-	if etag == "" {
-		return errManifest
-	}
-	return s.Bucket.DeleteObject(ref.Key, oss.WithContext(ctx), oss.IfMatch(etag))
-}
-
-// RemoveInputs is used for jobs that never produced a retrievable result.
-func (s *Store) RemoveInputs(ctx context.Context, m Manifest) error {
-	key, err := s.validate(m, false)
-	if err != nil {
-		return err
-	}
-	owner := Capture{ID: m.ID, UserID: m.UserID, ChannelID: m.ChannelID}.inputOwner()
-	for _, ref := range m.Materials {
-		if ref.Object.Key != "" {
-			if err = s.removeReference(ctx, owner, ref.Object); err != nil {
-				return err
-			}
-		}
-	}
-	return s.Bucket.DeleteObject(key, oss.WithContext(ctx))
 }
