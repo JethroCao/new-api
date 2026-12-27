@@ -5,6 +5,7 @@ const TASK_ID=/^task_[A-Za-z0-9_-]{1,180}$/;
 const ACTIVE=new Set(['NOT_START','SUBMITTED','QUEUED','IN_PROGRESS']);
 const TERMINAL=new Set(['SUCCESS','FAILURE']);
 const TIMEOUT_MS=2000;
+export const GATEWAY_TASK_BATCH_SIZE = 200;
 function unavailable() {
   // Raw driver errors may contain credentials, SQL or private task values.
   return Object.assign(new Error('Gateway task confirmation is unavailable.'),{code:'gateway_database_unavailable'});
@@ -76,7 +77,7 @@ export class GatewayTaskReader {
   }
 
   inspect(candidates) {
-    if(!Array.isArray(candidates) || candidates.length>200 || candidates.some(candidate=>
+    if(!Array.isArray(candidates) || candidates.length>GATEWAY_TASK_BATCH_SIZE || candidates.some(candidate=>
       !candidate || !UUID.test(candidate.id) || !TASK_ID.test(candidate.taskId)) ||
       new Set(candidates.map(candidate=>candidate.id)).size!==candidates.length ||
       new Set(candidates.map(candidate=>candidate.taskId)).size!==candidates.length) {

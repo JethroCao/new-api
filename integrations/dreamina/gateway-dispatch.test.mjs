@@ -4,16 +4,18 @@ import {mkdtemp, rm, readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Bridge, validateConfig} from './bridge.mjs';
+import {GatewayTaskReader} from './gateway-task-reader.mjs';
 import {quotedCLI} from './fixtures/quote-cli.mjs';
 
 const request={model:'seedance_2.5',prompt:'a paper boat',seconds:5};
 const catalog=JSON.parse(await readFile(new URL('./fixtures/video-models.json',import.meta.url),'utf8'));
-async function fixture(t) {
+async function fixture(t,options={}) {
   const dir=await mkdtemp(join(tmpdir(),'dreamina-dispatch-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const config=validateConfig({token:'test-only-gateway-key-32-characters',dataDir:dir,cli:process.execPath,
     projectId:'c2679e06-fce3-4b3c-9038-3729d426c2b8',userId:'123',space:'personal',publicUrl:'http://localhost:8787',
-    maxConcurrent:10,maxQueue:20,models:{'seedance_2.5':{kind:'video',model:'seedance_2.5',maxCredits:100}}});
+    maxConcurrent:10,maxQueue:20,models:{'seedance_2.5':{kind:'video',model:'seedance_2.5',maxCredits:100}},
+    databaseUrl:'sqlite://'+join(dir,'jobs.sqlite'),...options});
   const calls=[];
   const invoke=quotedCLI(async args=>{
     if(args[0]==='space')return {userId:'123',kind:'personal'};
@@ -43,6 +45,41 @@ test('batch confirmation starts a persisted job without a gateway status GET',as
   assert.equal(queries,1);
   assert.equal(a.status,'in_progress');assert.equal(b.status,'queued');
   assert.ok(a.timings.gateway_confirmed_at_ms);
+});
+
+test('350 admitted jobs survive a partial gateway outage and dispatch at most 250 at once',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:100000});
+  const {bridge,submit,calls,config}=await fixture(t,{storage:'database',maxConcurrent:250,maxQueue:350});
+  const jobs=[];
+  for(let i=0;i<350;i++)jobs.push(await submit('capacity_'+i));
+  await assert.rejects(submit('overflow'),{status:429,code:'active_queue_full'});
+
+  const reader=await GatewayTaskReader.open({url:'sqlite://'+join(config.dataDir,'host.sqlite'),channelId:3});
+  bridge.gatewayTaskReader=reader;
+  await assert.rejects(reader.inspect(jobs.slice(0,201).map(job=>({id:job.id,taskId:job.gatewayTaskId}))),
+    /Invalid gateway task read batch/);
+  const batches=[];
+  reader.read=async batch=>{
+    batches.push(batch.length);
+    if(batches.length===2)throw Error('host unavailable');
+    return batch.map(({id,taskId})=>({task_id:taskId,channel_id:3,platform:'dreamina-cli',
+      status:'SUBMITTED',private_data:{upstream_task_id:id}}));
+  };
+  await bridge.confirmGatewayTasks();
+  assert.deepEqual(batches,[200,150]);
+  assert.ok(jobs.slice(0,200).every(job=>bridge.dispatchAllowed(job)));
+  assert.ok(jobs.slice(200).every(job=>!bridge.dispatchAllowed(job)));
+  t.mock.timers.tick(1000);
+  await bridge.confirmGatewayTasks();
+  assert.ok(jobs.every(job=>bridge.dispatchAllowed(job)));
+
+  // This fixture submits one job per tick because all jobs share one canvas.
+  for(let i=0;i<251;i++)await bridge.tick();
+  assert.equal(jobs.filter(job=>job.status==='in_progress').length,250);
+  assert.equal(jobs.filter(job=>job.status==='queued').length,100);
+  const runs=calls.filter(args=>args[0]==='node' && args[1]==='run');
+  assert.equal(runs.length,250);
+  assert.equal(new Set(runs.map(args=>args.find(a=>a.startsWith('--submit-id=')))).size,250);
 });
 
 test('host terminal or mismatched identities cannot be started by a stale poll',async t=>{
@@ -114,7 +151,6 @@ test('a definitely undispatched job returned to queued can be reconfirmed',async
 
 test('HTTP admission plus a real host database row starts only the matching task without GET',async t=>{
   const {createServer}=await import('./bridge.mjs');
-  const {GatewayTaskReader}=await import('./gateway-task-reader.mjs');
   const {DatabaseSync}=await import('node:sqlite');
   const {bridge,config}=await fixture(t);
   const dbPath=join(config.dataDir,'host.sqlite');const host=new DatabaseSync(dbPath);t.after(()=>host.close());

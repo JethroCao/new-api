@@ -14,6 +14,7 @@ import { isAbsolute, join } from 'node:path';
 import { atomicJSON } from './state-file.mjs';
 import { CanvasPool } from './canvas-pool.mjs';
 import { DatabaseStore, storageError } from './database-store.mjs';
+import { GATEWAY_TASK_BATCH_SIZE } from './gateway-task-reader.mjs';
 import {MEDIA_RETENTION_SECONDS,mediaDeadlines,cleanupMedia as removeExpiredMedia} from './retention.mjs';
 import {OFFICIAL_POLICY,officialRequest,officialReferenceLimit,officialUsage} from './official-usage.js';
 import {probeBillingMedia} from './media-billing.mjs';
@@ -148,7 +149,7 @@ export function validateConfig(input) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/') fail('invalid config publicUrl');
   c.publicUrl = url.origin;
   for (const [key, min, max] of [['port', 1, 65535], ['pollMs', 1000, 60000], ['commandTimeoutMs', 1000, 600000],
-    ['maxQueue', 1, 200], ['maxConcurrent', 1, 200], ['maxAdmissions', 1, 200], ['maxInputBytes', 1, 64 * 1024 * 1024], ['historyCacheSize', 1, 1000], ['maxMediaBytes', 1, 1073741824], ['mediaTTL', 60, 86400],
+    ['maxQueue', 1, 350], ['maxConcurrent', 1, 250], ['maxAdmissions', 1, 200], ['maxInputBytes', 1, 64 * 1024 * 1024], ['historyCacheSize', 1, 1000], ['maxMediaBytes', 1, 1073741824], ['mediaTTL', 60, 86400],
     ['maxQueueWaitSeconds', 1, 1800], ['leaseSeconds', 1, 300], ['submitWorkers', 1, 12], ['pollWorkers', 1, 8], ['downloadWorkers', 1, 4], ['uploadWorkers', 1, 4], ['ossWorkers', 1, 4], ['inputPreparationWorkers', 1, 4], ['pollIntervalMs', 1000, 60000], ['catalogTTLms', 1000, 60000]]) {
     if (!integer(c[key], min, max)) fail('invalid config ' + key);
   }
@@ -1099,11 +1100,18 @@ export class Bridge {
       candidates.push({id: job.id, taskId});
     }
     if (!candidates.length) return Promise.resolve();
-    // maxQueue bounds this set at 200. This is one indexed host read, never a
-    // scan of historical jobs or one query/timer per pending task.
-    const confirmation = (async () => {
+    this.gatewayConfirmation = this.confirmGatewayBatches(candidates).finally(() => { this.gatewayConfirmation = null; });
+    return this.gatewayConfirmation;
+  }
+
+  async confirmGatewayBatches(candidates) {
+    // Keep host reads bounded. Each batch has its own five-second lease window.
+    for (let offset = 0; offset < candidates.length; offset += GATEWAY_TASK_BATCH_SIZE) {
+      if (this.closed) return;
+      const batch = candidates.slice(offset, offset + GATEWAY_TASK_BATCH_SIZE);
+      const started = Date.now();
       let matches;
-      try { matches = await this.gatewayTaskReader.inspect(candidates); }
+      try { matches = await this.gatewayTaskReader.inspect(batch); }
       catch {
         this.gatewayConfirmationFailures = Math.min(this.gatewayConfirmationFailures + 1, 6);
         this.nextGatewayConfirmation = Date.now() + Math.min(30000, 1000 * 2 ** (this.gatewayConfirmationFailures - 1));
@@ -1111,8 +1119,7 @@ export class Bridge {
         return; // existing authenticated host polls can still grant their lease
       }
       if (this.closed) return;
-      this.gatewayConfirmationFailures = 0;
-      for (const {id, taskId} of candidates) {
+      for (const {id, taskId} of batch) {
         const job = this.jobs.get(id);
         if (!job || (job.status !== 'queued' && !this.dispatchChecks.has(id)) || terminal(job) || hash(taskId) !== job.key) continue;
         const state = matches.get(id);
@@ -1134,9 +1141,8 @@ export class Bridge {
         }
         if (!this.closed && !terminal(job) && (job.status === 'queued' || this.dispatchChecks.has(id))) this.gatewayLeases.set(id, started + 5000);
       }
-    })();
-    this.gatewayConfirmation = confirmation.finally(() => { this.gatewayConfirmation = null; });
-    return this.gatewayConfirmation;
+    }
+    this.gatewayConfirmationFailures = 0;
   }
 
   tick() {

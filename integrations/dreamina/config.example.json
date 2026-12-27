@@ -131,11 +131,11 @@
       "maxCredits": 0
     }
   },
-  "maxConcurrent": 100,
+  "maxConcurrent": 250,
   "maxAdmissions": 100,
   "maxQueueWaitSeconds": 1800,
   "maxInputBytes": 67108864,
-  "maxQueue": 100,
+  "maxQueue": 350,
   "submitWorkers": 6,
   "pollWorkers": 4,
   "leaseSeconds": 300,
