@@ -10,6 +10,7 @@ import { readReference } from '../dreamina/media-input.mjs';
 const run = promisify(execFile);
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024;
 const MAX_SOURCE_URL = 16384;
+const MAX_BODY_BYTES = 192 * 1024;
 
 export async function probeSource(url, ffprobe, signal) {
   const source = await readReference({ url, type: 'video' }, MAX_SOURCE_BYTES, signal);
@@ -45,34 +46,99 @@ export async function probeSource(url, ffprobe, signal) {
   }
 }
 
-export function createProbeServer(probe) {
-  let active = 0;
-  return createServer({ requestTimeout: 5000, headersTimeout: 4000 }, async (request, response) => {
+function validBatchSource(value) {
+  if (typeof value !== 'string' || value.length > MAX_SOURCE_URL || !/^https:\/\//i.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password && !url.port && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
+async function probeDurations(urls, probe, signal) {
+  // Probe duplicates once, but return each occurrence in its original position.
+  const sources = [...new Set(urls)];
+  const durations = new Map();
+  for (let i = 0; i < sources.length; i += 2) {
+    signal.throwIfAborted();
+    const pair = sources.slice(i, i + 2);
+    // Don't release the slot while another download is still cleaning up.
+    const results = await Promise.allSettled(pair.map(url => probe(url, signal)));
+    for (const [index, result] of results.entries()) {
+      const ms = result.value?.durationMs;
+      if (!Number.isSafeInteger(ms) || ms < 1 || ms > 300000) throw new Error('Invalid reference duration');
+      durations.set(pair[index], ms);
+    }
+  }
+  return { durationsMs: urls.map(url => durations.get(url)) };
+}
+
+export function createProbeServer(probe, timeoutMs = 12000) {
+  // Batch jobs cannot consume either of the existing two Upscale slots.
+  const active = { single: 0, batch: 0 };
+  const options = { requestTimeout: 5000, headersTimeout: 4000, connectionsCheckingInterval: 1000 };
+  return createServer(options, async (request, response) => {
     const reply = (status, data) => {
+      if (response.destroyed || response.writableEnded) return;
       response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       response.end(JSON.stringify(data));
     };
     if (request.method !== 'POST' || request.url !== '/probe') return reply(404, { error: 'Not found' });
-    if (active >= 2) return reply(503, { error: 'Media probe is busy' });
-    const signal = AbortSignal.timeout(12000);
-    let payload = '';
-    active++;
+    const tooLarge = { error: 'Probe request exceeds the size limit' };
+    if (Number(request.headers['content-length']) > MAX_BODY_BYTES) return reply(413, tooLarge);
+    let payload;
+    let size = 0;
     try {
-      for await (const chunk of request.setEncoding('utf8')) {
-        payload += chunk;
-        if (payload.length > 2 * MAX_SOURCE_URL) return reply(413, { error: 'Probe request exceeds the size limit' });
+      const chunks = [];
+      for await (const chunk of request) {
+        size += chunk.length;
+        if (size > MAX_BODY_BYTES) return reply(413, tooLarge);
+        chunks.push(chunk);
       }
-      const url = JSON.parse(payload)?.url;
+      payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      return reply(400, { error: 'Invalid probe request' });
+    }
+    const batch = payload?.urls !== undefined;
+    if (batch) {
+      if (!/^application\/json(?:\s*;|$)/i.test(request.headers['content-type'] ?? '')) {
+        return reply(415, { error: 'JSON required' });
+      }
+      const urls = payload.urls;
+      if (payload.url !== undefined || !Array.isArray(urls) || urls.length < 1 || urls.length > 10 || !urls.every(validBatchSource)) {
+        return reply(400, { error: 'Expected 1 to 10 public HTTPS source URLs' });
+      }
+    } else {
+      if (size > 2 * MAX_SOURCE_URL) return reply(413, tooLarge);
+      const url = payload?.url;
       if (typeof url !== 'string' || url.length > MAX_SOURCE_URL || !/^https:\/\//i.test(url)) {
         return reply(400, { error: 'A public HTTPS source URL is required' });
       }
-      return reply(200, await probe(url, signal));
+    }
+
+    const kind = batch ? 'batch' : 'single';
+    if (active[kind] >= 2) return reply(503, { error: 'Media probe is busy' });
+    active[kind]++;
+    const controller = new AbortController();
+    response.once('close', () => controller.abort());
+    const timer = setTimeout(() => {
+      controller.abort();
+      if (batch) reply(504, { error: 'Media probe timed out' });
+      else reply(422, { error: 'Source video could not be verified' });
+    }, timeoutMs);
+    try {
+      const result = batch
+        ? await probeDurations(payload.urls, probe, controller.signal)
+        : await probe(payload.url, controller.signal);
+      return reply(200, result);
     } catch {
-      // Input URLs may contain signed query strings. Return no parser,
-      // transport, or subprocess details.
-      return reply(422, { error: 'Source video could not be verified' });
+      // Signed URLs and ffprobe diagnostics must never reach callers or logs.
+      return reply(422, { error: batch ? 'Video duration unavailable' : 'Source video could not be verified' });
     } finally {
-      active--;
+      clearTimeout(timer);
+      controller.abort();
+      active[kind]--;
     }
   });
 }
