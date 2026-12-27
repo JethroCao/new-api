@@ -113,6 +113,47 @@ func archiveVideo(ctx context.Context, task *model.Task, artifact types.TaskArti
 	return err
 }
 
+type archiveReferencePolicy struct {
+	network     *common.SSRFProtection
+	publicHTTPS bool
+}
+
+func newArchiveReferencePolicy(settings system_setting.FetchSetting) (archiveReferencePolicy, error) {
+	// Disabled gateway filters can contain stale deny-all allowlists. The
+	// archive still requires public IPv4 HTTPS, as the bridge does.
+	if !settings.EnableSSRFProtection {
+		return archiveReferencePolicy{
+			network:     &common.SSRFProtection{AllowedPorts: []int{443}},
+			publicHTTPS: true,
+		}, nil
+	}
+	network, err := common.NewSSRFProtectionFromFetchSetting(false, settings.DomainFilterMode, settings.IpFilterMode,
+		settings.DomainList, settings.IpList, settings.AllowedPorts, false)
+	return archiveReferencePolicy{network: network}, err
+}
+
+func (p archiveReferencePolicy) allowsURL(u *url.URL) bool {
+	if u == nil || u.User != nil || u.Fragment != "" || u.Hostname() == "" || strings.Contains(u.Hostname(), "%") {
+		return false
+	}
+	if p.publicHTTPS {
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if u.Scheme != "https" || strings.Contains(host, ":") || !strings.Contains(host, ".") ||
+			strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+			return false
+		}
+	}
+	return p.network.ValidateURL(u.String()) == nil
+}
+
+func (p archiveReferencePolicy) allowsAddress(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || (p.publicHTTPS && (port != "443" || strings.Contains(host, ":"))) {
+		return false
+	}
+	return p.network.IsIPAccessAllowed(net.ParseIP(host))
+}
+
 // A submitted URL never receives a provider credential or a channel's
 // private-network exception. Validate the address the kernel will connect
 // to, even if DNS changes between redirects or global private IPs are allowed.
@@ -120,37 +161,33 @@ func archiveReference(ctx context.Context, rawURL string, maxBytes int64, consum
 	if maxBytes <= 0 || len(rawURL) > 64<<10 {
 		return errTaskMediaRequestRejected
 	}
-	settings := system_setting.GetFetchSetting()
-	policy, err := common.NewSSRFProtectionFromFetchSetting(false, settings.DomainFilterMode, settings.IpFilterMode,
-		settings.DomainList, settings.IpList, settings.AllowedPorts, false)
+	policy, err := newArchiveReferencePolicy(*system_setting.GetFetchSetting())
 	if err != nil {
 		return errTaskMediaRequestRejected
 	}
-	validate := func(u *url.URL) error {
-		if u == nil || u.User != nil || u.Fragment != "" || u.Hostname() == "" ||
-			strings.Contains(u.Hostname(), "%") || policy.ValidateURL(u.String()) != nil {
-			return errTaskMediaRequestRejected
-		}
-		return nil
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil || validate(req.URL) != nil {
+	if err != nil || !policy.allowsURL(req.URL) {
 		return errTaskMediaRequestRejected
 	}
 	dialer := &net.Dialer{Timeout: 15 * time.Second, ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil || !policy.IsIPAccessAllowed(net.ParseIP(host)) {
+		if !policy.allowsAddress(address) {
 			return errTaskMediaRequestRejected
 		}
 		return nil
 	}}
 	client := &http.Client{
 		Transport: &http.Transport{
-			DialContext: dialer.DialContext, DisableKeepAlives: true, DisableCompression: true,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if policy.publicHTTPS {
+					network = "tcp4"
+				}
+				return dialer.DialContext(ctx, network, address)
+			},
+			DisableKeepAlives: true, DisableCompression: true,
 			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: taskMediaResponseHeaderTimeout,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 || validate(req.URL) != nil {
+			if len(via) >= 10 || !policy.allowsURL(req.URL) {
 				return errTaskMediaRequestRejected
 			}
 			req.Header = make(http.Header)

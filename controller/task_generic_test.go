@@ -952,7 +952,7 @@ func TestArchiveVideoRejectsIncompleteDownloads(t *testing.T) {
 func TestArchiveReferenceAlwaysBlocksPrivateHosts(t *testing.T) {
 	original := *system_setting.GetFetchSetting()
 	t.Cleanup(func() { *system_setting.GetFetchSetting() = original })
-	*system_setting.GetFetchSetting() = system_setting.FetchSetting{AllowPrivateIp: true}
+	*system_setting.GetFetchSetting() = system_setting.FetchSetting{EnableSSRFProtection: true, AllowPrivateIp: true}
 	for _, rawURL := range []string{
 		"file:///etc/hosts", "http://user:password@127.0.0.1/", "http://127.0.0.1/", "https://[::1]/",
 		"http://[::ffff:10.0.0.1]/", "http://169.254.169.254/", "http://localhost/",
@@ -963,6 +963,66 @@ func TestArchiveReferenceAlwaysBlocksPrivateHosts(t *testing.T) {
 		})
 		assert.ErrorIs(t, err, errTaskMediaRequestRejected, rawURL)
 	}
+}
+
+func TestArchiveReferencePublicHTTPS(t *testing.T) {
+	// Inactive lists must not reject public media or permit internal origins.
+	settings := system_setting.FetchSetting{AllowPrivateIp: true, DomainFilterMode: true, IpFilterMode: true}
+	policy, err := newArchiveReferencePolicy(settings)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		target string
+		allow  bool
+	}{
+		{"https://media.example.org/asset?signature=abc", true},
+		{"https://cdn.example.org:443/asset", true},
+		{"https://media.example.org:8443/", false},
+		{"http://media.example.org:443/", false},
+		{"https://user@cdn.example.org/", false},
+		{"https://cdn.example.org/#fragment", false},
+		{"https://localhost/", false},
+		{"https://media.LOCALHOST./", false},
+		{"https://media.local/", false},
+		{"https://169.254.169.254/", false},
+		{"https://[::ffff:8.8.8.8]/", false},
+		{"https://[2606:4700:4700::1111]/", false},
+	} {
+		target, err := url.Parse(tc.target)
+		require.NoError(t, err)
+		assert.Equal(t, tc.allow, policy.allowsURL(target), tc.target)
+	}
+	// Check the dial target independently of the submitted hostname.
+	assert.True(t, policy.allowsAddress("8.8.8.8:443"))
+	for _, address := range []string{
+		"8.8.8.8:444", "127.0.0.1:443", "10.0.0.1:443", "100.100.100.200:443",
+		"169.254.169.254:443", "[::1]:443", "[::ffff:8.8.8.8]:443", "[2002:808:808::1]:443",
+	} {
+		assert.False(t, policy.allowsAddress(address), address)
+	}
+}
+
+func TestArchiveReferenceActiveFetchPolicy(t *testing.T) {
+	source, err := url.Parse("https://media.example.org/image.jpg")
+	require.NoError(t, err)
+	settings := system_setting.FetchSetting{EnableSSRFProtection: true, AllowPrivateIp: true, DomainFilterMode: true, IpFilterMode: true}
+	policy, err := newArchiveReferencePolicy(settings)
+	require.NoError(t, err)
+	assert.False(t, policy.allowsURL(source))
+	assert.False(t, policy.allowsAddress("8.8.8.8:443"))
+
+	settings.DomainList = []string{"media.example.org"}
+	settings.IpList = []string{"8.8.8.0/24", "10.0.0.0/8"}
+	policy, err = newArchiveReferencePolicy(settings)
+	require.NoError(t, err)
+	assert.True(t, policy.allowsURL(source))
+	assert.True(t, policy.allowsAddress("8.8.8.8:443"))
+	assert.False(t, policy.allowsAddress("10.0.0.1:443"))
+
+	settings.DomainFilterMode, settings.IpFilterMode = false, false
+	policy, err = newArchiveReferencePolicy(settings)
+	require.NoError(t, err)
+	assert.False(t, policy.allowsURL(source))
+	assert.False(t, policy.allowsAddress("8.8.8.8:443"))
 }
 
 // Allow tests to simulate a concurrent writer without giving the archive
