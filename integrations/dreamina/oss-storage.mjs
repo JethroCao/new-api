@@ -32,9 +32,9 @@ export class OSSStorage {
     if (destination.bucket !== this.config.bucket || destination.region !== this.config.region) throw Error('OSS destination does not match the original task');
   }
 
-  async verify(object) {
+  async verify(object, options) {
     this.assertDestination(object);
-    const result=await this.client.head(object.key);
+    const result=await this.client.head(object.key,options);
     const h=result.res.headers;
     if (Number(h['content-length']) !== object.size || h['x-oss-meta-sha256'] !== object.sha256) throw Error('OSS object integrity mismatch');
     return result;

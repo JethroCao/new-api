@@ -34,7 +34,7 @@ async function inputsArchived(job,inputReceipt){
   return false;
  }
 }
-export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.now(),onError=()=>{},remove=unlink,inputReceipt}){
+export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.now(),onError=()=>{},remove=unlink,inputReceipt,videoFrom,verifyVideos}){
  const groups=new Map();
  for(const entry of await readdir(dataDir,{withFileTypes:true})){
   if(!entry.isFile())continue; // Never follow symlinks or enter credential/recovery directories.
@@ -51,7 +51,9 @@ export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.n
    if(!deadlines.input_expires_at)continue;
    // Failed outputs and partial downloads keep their original recovery window.
    const recoveryExpires=timestamp(job.completed_at)?job.completed_at+MEDIA_RETENTION_SECONDS:undefined;
-   let archived;
+   const checkVideo=job.request.kind==='video' && job.status==='completed' && job.outputStorage?.status==='ready' &&
+    timestamp(videoFrom) && timestamp(job.created_at)>=videoFrom && timestamp(job.completed_at) && job.completed_at>=job.created_at;
+   let archived,videosVerified;
    for(const name of groups.get(id)){
     const input=(job.inputs||[]).some(f=>f.filename===name);
     const output=(job.files||[]).find(f=>f.filename===name);
@@ -60,6 +62,18 @@ export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.n
     if(output && job.outputStorage?.status==='ready'){
      if(!output.oss?.key)continue;
      expires=deadlines.local_content_expires_at;
+     if(checkVideo){
+      if(videosVerified===undefined){
+       // Missing or mismatched objects must not fall through to a time-only deletion.
+       try{videosVerified=await verifyVideos(job)===true;}
+       catch{videosVerified=false;}
+       if(!videosVerified && !isBusy(id)){
+        result.errors++;onError({job_id:id,code:'oss_video_unverified'});
+       }
+      }
+      if(!videosVerified)continue;
+      expires=job.completed_at;
+     }
     }else if(output)expires=deadlines.content_expires_at || recoveryExpires;
     else if(partial)expires=recoveryExpires;
     else if(input){
@@ -72,6 +86,7 @@ export async function cleanupMedia({dataDir,loadJobs,isBusy=()=>false,now=Date.n
     if(!expires||now<expires*1000||isBusy(id))continue;
     try{
      const path=join(dataDir,name),info=await lstat(path);if(!info.isFile())continue;
+     if(isBusy(id) || (checkVideo && output && info.size!==output.size))continue;
      await remove(path);result.deleted_files++;result.deleted_bytes+=info.size;
     }catch(error){if(error.code==='ENOENT')continue;result.errors++;onError({job_id:id,code:error.code||'cleanup_failed'});}
    }

@@ -161,6 +161,92 @@ test('early cleanup skips mismatched or missing OSS output identities before rea
  assert.equal(calls,1);
 });
 
+test('video cleanup re-reads the durable completion and verifies every OSS output before removing local copies',async t=>{
+ const {bridge,j,dir}=await fixture(t);
+ const env='DREAMINA_OSS_VIDEO_CLEANUP_FROM',original=process.env[env];
+ t.after(()=>{if(original===undefined)delete process.env[env];else process.env[env]=original;});
+ process.env[env]=String(j.created_at);
+ j.request.n=2;
+ j.files.push({...j.files[0],resourceId:'second',filename:id+'-1.bin'});
+ j.downloadResources.push('second');
+ await writeFile(join(dir,j.files[1].filename),video);
+ const checked=[];
+ let problem;
+ bridge.oss=new OSSStorage(oss,{head:async key=>{
+  checked.push(key);
+  const headers={'content-length':String(video.length),'x-oss-meta-sha256':digest};
+  if(key.endsWith('002.mp4')){
+   if(problem==='missing')throw Object.assign(Error('missing'),{status:404});
+   if(problem==='busy')bridge.inFlight.set(id,{lane:'oss'});
+   if(problem==='slow')t.mock.timers.tick(26000);
+   if(problem==='size')headers['content-length']='1';
+   if(problem==='digest')headers['x-oss-meta-sha256']='0'.repeat(64);
+  }
+  return {res:{status:200,headers}};
+ }},{signatureUrlV4:async(method,seconds,options,key)=>'https://test.example/'+key});
+ // Simulate an interrupted final save after both intermediate checkpoints have succeeded.
+ const save=bridge.save.bind(bridge);
+ bridge.save=async job=>{
+  if(job.status==='completed')throw Error('last write failed');
+  return save(job);
+ };
+ await assert.rejects(bridge.uploadOutputs(j),/last write failed/);
+ assert.equal(bridge.jobs.get(id).status,'completed');
+ checked.length=0;
+ assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+ assert.deepEqual(checked,[],'the persisted checkpoint is still uploading');
+ await save(j);
+ process.env[env]=String(j.created_at+1);
+ assert.equal((await bridge.cleanupMedia()).deleted_files,0,'older job stays on the existing retention schedule');
+ process.env[env]=String(j.created_at);
+ const other=structuredClone(j);
+ other.files[1].oss.key=other.files[0].oss.key;
+ await save(other);
+ assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+ assert.deepEqual(checked,[],'check the entire destination list before making requests');
+ await save(j);
+ t.mock.timers.enable({apis:['Date'],now:j.completed_at*1000});
+ for(problem of ['missing','size','digest','slow','busy']){
+  assert.equal((await bridge.cleanupMedia()).deleted_files,0,problem);
+  bridge.inFlight.delete(id);
+  assert.deepEqual(checked.splice(0),j.files.map(f=>f.oss.key));
+  for(const f of j.files)assert.deepEqual(await readFile(join(dir,f.filename)),video);
+ }
+ problem=undefined;
+ assert.deepEqual(await bridge.cleanupMedia(),{deleted_files:2,deleted_bytes:video.length*2,errors:0});
+ assert.deepEqual(checked,j.files.map(f=>f.oss.key));
+ for(const f of j.files)await assert.rejects(stat(join(dir,f.filename)),{code:'ENOENT'});
+ assert.deepEqual(JSON.parse(await readFile(join(dir,id+'.json'),'utf8')),j);
+ assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+});
+
+test('partial video delivery preserves sparse local indices and requires a verified OSS copy even after four hours',async t=>{
+ const {bridge,j,dir}=await fixture(t);
+ const env='DREAMINA_OSS_VIDEO_CLEANUP_FROM',original=process.env[env];
+ t.after(()=>{if(original===undefined)delete process.env[env];else process.env[env]=original;});
+ process.env[env]=String(j.created_at);
+ j.request.n=2;
+ j.downloadResources.unshift('missing');
+ j.files[0].filename=id+'-1.bin';
+ const path=join(dir,j.files[0].filename);
+ await writeFile(path,video);
+ let available=true;
+ bridge.oss=new OSSStorage(oss,{head:async key=>{
+  assert.ok(key.endsWith('/outputs/001.mp4'));
+  if(!available)throw Error('temporarily unavailable');
+  return {res:{status:200,headers:{'content-length':String(video.length),'x-oss-meta-sha256':digest}}};
+ }},{signatureUrlV4:async()=> 'https://test.example/video'});
+ await bridge.uploadOutputs(j);
+ t.mock.timers.enable({apis:['Date'],now:(j.completed_at+14401)*1000});
+ available=false;
+ assert.equal((await bridge.cleanupMedia()).deleted_files,0);
+ assert.deepEqual(await readFile(path),video);
+ available=true;
+ assert.equal((await bridge.cleanupMedia()).deleted_files,1);
+ await assert.rejects(stat(path),{code:'ENOENT'});
+ assert.deepEqual(await readFile(join(dir,id+'-0.bin')),video);
+});
+
 test('OSS client checks remote metadata, uses private streamed PUT and signs public V4 URL',async t=>{
  const {dir,j}=await fixture(t);const requests=[];
  const client={head:async()=>{throw Object.assign(Error('missing'),{status:404});},putStream:async(key,stream,opts)=>{const chunks=[];for await(const c of stream)chunks.push(c);assert.deepEqual(Buffer.concat(chunks),video);requests.push(opts);return {res:{status:200}};}};

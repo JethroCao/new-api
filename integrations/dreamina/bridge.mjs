@@ -415,15 +415,50 @@ export class Bridge {
     if (this.lock) { await this.lock.close(); await unlink(join(this.config.dataDir, '.lock')).catch(e => { if (e.code !== 'ENOENT') throw e; }); }
   }
 
+  async verifyVideoOutputs(job, deadline) {
+    const storage=job.outputStorage;
+    if (!this.oss || !this.config.oss || job.context!==this.contextKey || job.attention ||
+        storage.type!=='oss' || storage.prefix!==this.config.oss.prefix ||
+        storage.bucket!==this.config.oss.bucket || storage.region!==this.config.oss.region ||
+        !Array.isArray(job.files) || !integer(job.files.length,1,4) ||
+        !Array.isArray(job.downloadResources) || !Array.isArray(storage.urls) || storage.urls.length!==job.files.length) return false;
+    const directory=ossJobDirectory(job);
+    let lastIndex=-1;
+    for (const [i,file] of job.files.entries()) {
+      const object=file.oss;
+      // A partial delivery keeps the original resource indices on disk, but OSS keys are dense.
+      const index=job.downloadResources.indexOf(file.resourceId);
+      if (index<=lastIndex || !file.resourceId || file.filename!==job.id+'-'+index+'.bin' ||
+          !['video/mp4','video/webm'].includes(file.mime) || !storage.urls[i] ||
+          object?.key!==directory+'/outputs/'+String(i+1).padStart(3,'0')+'.mp4' ||
+          object.bucket!==storage.bucket || object.region!==storage.region ||
+          !Number.isSafeInteger(file.size) || file.size<=0 || object.size!==file.size ||
+          !/^[a-f0-9]{64}$/.test(file.sha256) || object.sha256!==file.sha256) return false;
+      lastIndex=index;
+    }
+    // Recheck the whole batch before releasing any local copy, even after a restart.
+    for (const file of job.files) {
+      const timeout=Math.min(2500,deadline-Date.now());
+      if (timeout<=0 || this.closed || this.inFlight.has(job.id)) return false;
+      const {res}=await this.oss.verify(file.oss,{timeout});
+      if (res.status!==200) return false;
+    }
+    return Date.now()<deadline;
+  }
+
   cleanupMedia() {
     if(this.mediaCleanup)return this.mediaCleanup;
     if(this.closed)return Promise.resolve({deleted_files:0,deleted_bytes:0,errors:0});
     // Only the gateway knows which groups opted into archival. Read its
     // receipt from this bridge's private bucket, never upload inputs here.
     const verify=process.env.NEXORA_ARCHIVE_DREAMINA_INPUTS==='true' && this.oss?.client && this.config.oss;
+    // Fixed Unix admission cutoff. Older deliveries retain their original deadlines.
+    const cutoff=process.env.DREAMINA_OSS_VIDEO_CLEANUP_FROM;
+    const videoFrom=/^[1-9]\d{9}$/.test(cutoff || '') ? Number(cutoff) : undefined;
     // Don't let a slow archive prevent the ordinary TTL sweep or shutdown.
     const checkUntil=Date.now()+15000;
     this.mediaCleanup=removeExpiredMedia({dataDir:this.config.dataDir,
+      videoFrom,verifyVideos:job=>this.verifyVideoOutputs(job,checkUntil+10000),
       inputReceipt:verify ? async job=>{
         const {bucket,region,prefix}=job.outputStorage;
         if(this.closed || Date.now()>=checkUntil || job.context!==this.contextKey || job.inputs.length>128 ||
@@ -462,7 +497,8 @@ export class Bridge {
         if(Date.now()<checkUntil)return receipt;
       } : undefined,
       loadJobs:async ids=>{
-        const jobs=new Map(ids.filter(id=>this.jobs.has(id)).map(id=>[id,this.jobs.get(id)]));
+        // A cached job can already say "completed" while the last save is pending or failed.
+        const jobs=videoFrom ? new Map() : new Map(ids.filter(id=>this.jobs.has(id)).map(id=>[id,this.jobs.get(id)]));
         const missing=ids.filter(id=>!jobs.has(id));
         if(this.store){for(const job of await this.store.getMany(missing))jobs.set(job.id,job);}
         else for(const id of missing){
