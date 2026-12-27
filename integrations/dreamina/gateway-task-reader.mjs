@@ -4,6 +4,8 @@ const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TASK_ID=/^task_[A-Za-z0-9_-]{1,180}$/;
 const ACTIVE=new Set(['NOT_START','SUBMITTED','QUEUED','IN_PROGRESS']);
 const TERMINAL=new Set(['SUCCESS','FAILURE']);
+// Matches model.TaskRefundLegacyCutoff. Older timeouts can clear quota without a refund.
+const REFUND_CUTOFF=1771718400;
 const TIMEOUT_MS=2000;
 export const GATEWAY_TASK_BATCH_SIZE = 200;
 function unavailable() {
@@ -55,9 +57,10 @@ export class GatewayTaskReader {
     }
   }
 
-  async read(candidates) {
+  async read(candidates,checkTimeout) {
     await this.connect();
-    const sql='SELECT task_id,platform,channel_id,status,private_data FROM tasks WHERE task_id IN ('+
+    const extra=checkTimeout?',quota,fail_reason,submit_time,finish_time':'';
+    const sql='SELECT task_id,platform,channel_id,status,private_data'+extra+' FROM tasks WHERE task_id IN ('+
       candidates.map(()=>'?').join(',')+') LIMIT 401';
     const args=candidates.map(candidate=>candidate.taskId);
     if(this.kind==='postgres') {
@@ -76,7 +79,7 @@ export class GatewayTaskReader {
     this.connection.exec('COMMIT');return rows;
   }
 
-  inspect(candidates) {
+  inspect(candidates,{checkTimeout=false}={}) {
     if(!Array.isArray(candidates) || candidates.length>GATEWAY_TASK_BATCH_SIZE || candidates.some(candidate=>
       !candidate || !UUID.test(candidate.id) || !TASK_ID.test(candidate.taskId)) ||
       new Set(candidates.map(candidate=>candidate.id)).size!==candidates.length ||
@@ -89,7 +92,7 @@ export class GatewayTaskReader {
       if(this.closed)throw unavailable();
       if(!batch.length)return new Map();
       try {
-        const rows=await this.read(batch);
+        const rows=await this.read(batch,checkTimeout);
         // Never make a decision from a truncated set of duplicate task rows.
         if(rows.length>400)throw unavailable();
         const byTask=new Map();
@@ -107,7 +110,16 @@ export class GatewayTaskReader {
             if(row.platform==='dreamina-cli' && Number(row.channel_id)===this.channelId &&
                 privateData && !Array.isArray(privateData) && privateData.upstream_task_id===id) {
               if(ACTIVE.has(row.status))state='active';
-              else if(TERMINAL.has(row.status))state='terminal';
+              else if(TERMINAL.has(row.status)) {
+                state='terminal';
+                // The host commits FAILURE before refunding. The remaining
+                // quota is cleared separately after the funding refund.
+                if(checkTimeout && row.status==='FAILURE' && row.fail_reason==='Task timed out' &&
+                    (row.quota===0 || row.quota==='0') &&
+                    Number.isSafeInteger(Number(row.submit_time)) && Number(row.submit_time)>=REFUND_CUTOFF &&
+                    Number.isSafeInteger(Number(row.finish_time)) && Number(row.finish_time)>=Number(row.submit_time) &&
+                    Number(row.finish_time)<=Math.floor(Date.now()/1000))state='timeout_cleared';
+              }
             }
           }
           result.set(id,state);

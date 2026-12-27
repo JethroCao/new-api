@@ -92,7 +92,7 @@ async function gatewayFixture(t) {
  const dir=await mkdtemp(join(tmpdir(),'dreamina-gateway-db-'));
  const url=process.env.DREAMINA_TEST_DATABASE_URL || 'sqlite://'+join(dir,'gateway.sqlite');
  const store=await DatabaseStore.open({url,context:hash(randomUUID())});
- await store.raw('CREATE TABLE IF NOT EXISTS tasks (task_id VARCHAR(191) NOT NULL, platform VARCHAR(30), channel_id INTEGER, status VARCHAR(20), private_data TEXT)');
+ await store.raw('CREATE TABLE IF NOT EXISTS tasks (task_id VARCHAR(191) NOT NULL, platform VARCHAR(30), channel_id INTEGER, status VARCHAR(20), private_data TEXT, quota BIGINT, fail_reason TEXT, submit_time BIGINT, finish_time BIGINT)');
  const created=[];
  const {GatewayTaskReader}=await import('./gateway-task-reader.mjs');
  const reader=await GatewayTaskReader.open({url,channelId:1});
@@ -139,6 +139,27 @@ test('gateway reader observes terminal changes on its next batch and refuses rea
  assert.equal((await reader.inspect([candidate])).get(candidate.id),'terminal');
  await reader.close();
  await assert.rejects(reader.inspect([candidate]),e=>e.code==='gateway_database_unavailable'&&!e.message.includes('secret'));
+});
+
+test('gateway timeout confirmation requires the exact failed task and cleared hold',async t=>{
+ const {store,reader,insert}=await gatewayFixture(t);
+ const candidate=await insert('FAILURE');
+ const inspect=async()=> (await reader.inspect([candidate],{checkTimeout:true})).get(candidate.id);
+ const reason='Task timed out',submitted=1771718410,finished=submitted+259201;
+ const set=async (quota,why=reason,start=submitted,end=finished,status='FAILURE',channel=1)=>
+   store.raw('UPDATE tasks SET quota=?,fail_reason=?,submit_time=?,finish_time=?,status=?,channel_id=? WHERE task_id=?',
+     [quota,why,start,end,status,channel,candidate.taskId]);
+ for(const args of [[null],[123],[0,'Task timed out (legacy)'],[0,reason,1],[0,reason,submitted,0],
+   [0,reason,submitted,finished,'SUCCESS'],[0,reason,submitted,finished,'IN_PROGRESS'],[0,reason,submitted,finished,'FAILURE',3]]){
+   await set(...args);assert.notEqual(await inspect(),'timeout_cleared');
+ }
+ await set(0);
+ assert.equal(await inspect(),'timeout_cleared');
+ assert.equal((await reader.inspect([candidate])).get(candidate.id),'terminal');
+ const wrong={...candidate,id:randomUUID()};
+ assert.equal((await reader.inspect([wrong],{checkTimeout:true})).get(wrong.id),'mismatch');
+ await store.raw('INSERT INTO tasks(task_id) VALUES(?)',[candidate.taskId]);
+ assert.equal(await inspect(),'mismatch');
 });
 
 test('gateway reader lazily connects without creating a missing SQLite database and can recover when it appears',async t=>{

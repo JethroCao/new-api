@@ -400,6 +400,7 @@ export class Bridge {
     this.gatewayLeases = new Map(); this.gatewayBlocks = new Set(); this.dispatchChecks = new Set();
     this.gatewayTaskReader = null; this.gatewayConfirmation = null;
     this.nextGatewayConfirmation = 0; this.gatewayConfirmationFailures = 0;
+    this.timeoutCheckRetryAt = 0;
   }
 
   async close() {
@@ -940,6 +941,9 @@ export class Bridge {
     if(job.status==='completed'){action='completed';message='生成完成';}
     else if(job.status==='failed') {
       action='review_failure';message='任务失败，请核对原因后再提交';
+      if(job.error?.code==='gateway_timeout_cleared') {
+        action='manual_review';message='网关已超时且预扣已清零，已停止轮询。即梦结果待核查，请勿重复提交';
+      }
       if(String(job.error?.upstream_code)==='20005'){action='add_credits_then_resubmit';message='请补充当前成员积分后重新提交';}
       if(['20100','20110','20115'].includes(String(job.error?.upstream_code))){action='fix_input_then_resubmit';message='请修改输入内容后重新提交，不自动重试';}
       if(job.error?.code==='queue_expired'){action='resubmit';message='本地排队超时，可重新提交';}
@@ -1202,7 +1206,7 @@ export class Bridge {
           this.schedulerError = error;
           throw error;
         }).finally(() => {
-          if (!terminal(job) && lane === 'poll') this.nextPoll.set(job.id, Date.now() + this.config.pollIntervalMs);
+          if (!terminal(job) && lane === 'poll' && this.jobs.get(job.id) === job) this.nextPoll.set(job.id, Date.now() + this.config.pollIntervalMs);
           if (!terminal(job) && lane === 'download') this.nextDownload.set(job.id, Date.now() + this.config.pollIntervalMs);
           this.inFlight.delete(job.id);
         });
@@ -1405,6 +1409,45 @@ export class Bridge {
     await this.save(job);
   }
 
+  // Only called by the worker holding this job's poll slot, after a fresh
+  // inconclusive lookup of the original submission. Never cancel or refund.
+  async saveUnconfirmed(job) {
+    const taskId = job.gatewayTaskId;
+    if (!this.gatewayTaskReader || this.closed || Date.now() < this.timeoutCheckRetryAt ||
+        job.status !== 'in_progress' || job.attention !== 'manual_recovery_required' ||
+        job.request.kind !== 'video' || job.context !== this.contextKey ||
+        !UUID.test(job.submitId) || !job.timings?.submit_started_at_ms ||
+        !/^task_[A-Za-z0-9_-]{1,160}$/.test(taskId) || hash(taskId) !== job.key ||
+        job.billing?.request_id !== taskId || job.runConflict ||
+        job.timings.accepted_at_ms !== undefined || job.timings.accepted_observed_at_ms !== undefined ||
+        job.terminalOperationState || job.downloadResources || job.unverifiedDownloadResources ||
+        job.files?.length || job.observedResourceIds?.length || job.observedResourceStates?.length ||
+        job.observedSuccessIds?.length || (job.outputStorage && job.outputStorage.status !== 'pending')) {
+      return this.save(job);
+    }
+
+    let matches;
+    try {
+      matches = await this.gatewayTaskReader.inspect([{id:job.id, taskId}], {checkTimeout:true});
+    } catch {
+      this.timeoutCheckRetryAt = Date.now() + 30000;
+      this.onEvent?.({event:'dreamina_timeout_check_unavailable', job_id:job.id});
+      return this.save(job);
+    }
+    if (this.closed || matches.get(job.id) !== 'timeout_cleared') return this.save(job);
+
+    // End local scheduling only. No upstream terminal proof or completion
+    // timestamp: retain the original evidence and do not start media expiry.
+    const stopped = structuredClone(job);
+    stopped.status = 'failed';
+    delete stopped.attention;
+    stopped.error = {code:'gateway_timeout_cleared', message:'网关已超时且预扣已清零，即梦提交结果待核查'};
+    stopped.diagnostics.next_poll_at_ms = 0;
+    stopped.diagnostics.polling_stopped_at_ms = Date.now();
+    await this.save(stopped);
+    this.onEvent?.({event:'dreamina_timeout_polling_stopped', job_id:job.id, task_id:taskId});
+  }
+
   async processJob(job) {
     this.resumeUnverifiedCompletion(job);
     if (terminal(job)) return;
@@ -1601,6 +1644,7 @@ export class Bridge {
       job.diagnostics.consecutive_query_errors=(job.diagnostics.consecutive_query_errors || 0)+1;
       const delay=uncertain || job.runConflict ? 60000 : Math.min(60000,5000 * 2 ** Math.min(job.diagnostics.consecutive_query_errors-1,4));
       job.diagnostics.next_poll_at_ms=Date.now()+delay;
+      if (String(error.cliError?.code) === '40012') return this.saveUnconfirmed(job);
       await this.save(job); return;
     }
     job.timings.last_poll_finished_at_ms = Date.now();
@@ -1626,6 +1670,13 @@ export class Bridge {
       job.attention = job.runConflict ? 'run_conflict' : 'manual_recovery_required';
       if (operation.submissionError) this.recordIssue(job,'query',operation.submissionError,'submission_uncertain');
       job.diagnostics.next_poll_at_ms = Date.now() + 60000;
+      const resources = operation.resources ?? [];
+      if (outcome === 'unknown' && !isTerminalOperation(state) &&
+          ['20001','20070','40012'].includes(String(operation.submissionError?.code)) &&
+          !['accepted','in_progress'].includes(submission) &&
+          Array.isArray(resources) && resources.every(r => r?.state === 'pending')) {
+        return this.saveUnconfirmed(job);
+      }
       await this.save(job); return;
     }
     const outputs = Array.isArray(operation.resources) ? operation.resources : [];

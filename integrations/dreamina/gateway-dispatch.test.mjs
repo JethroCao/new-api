@@ -47,6 +47,77 @@ test('batch confirmation starts a persisted job without a gateway status GET',as
   assert.ok(a.timings.gateway_confirmed_at_ms);
 });
 
+test('a cleared host timeout releases only the unconfirmed slot, including after restart',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:1800000000000});
+  const {bridge,config,cli,submit}=await fixture(t,{storage:'database',maxConcurrent:1,maxQueue:1});
+  const job=await submit('refunded'),original=job.submitId;
+  let runs=0,polls=0,host='active';
+  bridge.cli=async args=>{
+    if(args[0]==='node' && args[1]==='run'){
+      runs++;throw Object.assign(Error('uncertain'),{cliError:{code:40008}});
+    }
+    if(args[0]==='operation'){
+      polls++;assert.equal(args[2],original);
+      throw Object.assign(Error('uncertain'),{cliError:{code:40012,request_id:'query123'}});
+    }
+    return cli(args);
+  };
+  bridge.gatewayTaskReader={inspect:async (batch,opts)=>{
+    assert.deepEqual(batch,[{id:job.id,taskId:job.gatewayTaskId}]);
+    if(host==='unavailable')throw Error('database unavailable');
+    return new Map([[job.id,opts?.checkTimeout?host:'active']]);
+  }};
+  await bridge.tick();
+  for(const state of ['active','terminal','mismatch','missing','unavailable']){
+    host=state;t.mock.timers.tick(61000);await bridge.tick();
+    assert.equal(bridge.get(job.id).status,'in_progress');
+    await assert.rejects(submit('other'),{code:'active_queue_full'});
+  }
+  host='timeout_cleared';t.mock.timers.tick(61000);
+  await Promise.all([bridge.tick(),bridge.tick()]);
+  const receipt=bridge.get(job.id);
+  assert.equal(receipt.status,'failed');
+  assert.equal(receipt.error.code,'gateway_timeout_cleared');
+  assert.equal(receipt.recovery.action,'manual_review');
+  assert.equal(receipt.diagnostics.last_error.request_id,'query123');
+  assert.equal(receipt.terminal_proof,false);
+  assert.equal(receipt.input_expires_at,undefined);
+  assert.equal(bridge.nextPoll.has(job.id),false);
+  t.mock.timers.tick(120000);await bridge.tick();
+  assert.equal(polls,6);assert.equal(runs,1);
+  assert.equal((await submit('refunded')).submitId,original);
+  const other=await submit('other');
+  await bridge.close();
+  const restored=await Bridge.open(config,cli);t.after(()=>restored.close());
+  assert.deepEqual([...restored.jobs.keys()],[other.id]);
+  assert.equal((await restored.loadJob(job.id)).submitId,original);
+  await restored.observe(other.id);await restored.tick();
+  assert.equal(restored.get(other.id).status,'in_progress');
+});
+
+test('pending placeholders can be released after timeout but accepted work and outputs stay live',async t=>{
+  const {bridge,submit,cli}=await fixture(t);
+  const jobs=[];
+  for(const name of ['reservation','team','accepted','observed','resource','running','succeeded','conflict']){
+    const job=await submit(name);
+    jobs.push(job);
+    job.status='in_progress';job.timings.submit_started_at_ms=Date.now();
+  }
+  jobs[2].timings.accepted_at_ms=Date.now();
+  jobs[3].timings.accepted_observed_at_ms=Date.now();
+  jobs[4].observedResourceIds=['previous'];
+  jobs[7].runConflict='run_subject_mismatch';
+  bridge.cli=async args=>{
+    if(args[0]!=='operation')return cli(args);
+    const i=jobs.findIndex(job=>job.submitId===args[2]);
+    return {operationRef:args[2],state:'running',submission:{state:'completed'},submissionOutcome:'unknown',
+      submissionError:{code:i===1?20070:20001},resources:[{resourceId:'placeholder',state:i===5?'running':i===6?'succeeded':'pending'}]};
+  };
+  bridge.gatewayTaskReader={inspect:async batch=>new Map(batch.map(({id})=>[id,'timeout_cleared']))};
+  for(const job of jobs)await bridge.processJob(job);
+  assert.deepEqual(jobs.map(j=>bridge.get(j.id).status),['failed','failed',...Array(6).fill('in_progress')]);
+});
+
 test('350 admitted jobs survive a partial gateway outage and dispatch at most 250 at once',async t=>{
   t.mock.timers.enable({apis:['Date'],now:100000});
   const {bridge,submit,calls,config}=await fixture(t,{storage:'database',maxConcurrent:250,maxQueue:350});
