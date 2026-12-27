@@ -26,6 +26,9 @@ const (
 	spoolTTL       = 4 * time.Hour
 )
 
+// ErrAwaitingResult defers classification without counting an upload failure.
+var ErrAwaitingResult = errors.New("waiting for task artifacts")
+
 type Capture struct {
 	ID                                int64
 	UserID, ChannelID                 int
@@ -34,6 +37,7 @@ type Capture struct {
 	Submitted                         int64
 	Body                              []byte `json:"-"`
 	Replay                            bool   `json:"-"`
+	WaitForVideo                      bool   `json:"-"`
 }
 
 type spoolEntry struct {
@@ -49,17 +53,18 @@ type spoolEntry struct {
 // Each gateway process owns a private local queue. The directory must not
 // be shared with a second process, a network volume or the scratch directory.
 type Spool struct {
-	dir     string
-	aead    cipher.AEAD
-	limit   int64
-	wake    chan struct{}
-	running atomic.Bool
-	mu      sync.Mutex
-	used    int64
-	entries []spoolEntry
+	dir            string
+	aead           cipher.AEAD
+	limit          int64
+	wake           chan struct{}
+	running        atomic.Bool
+	mu             sync.Mutex
+	used           int64
+	candidateBytes int64
+	entries        []spoolEntry
 }
 
-var spoolFile = regexp.MustCompile(`^capture-[A-Z2-7]{26,}\.(tmp|enc)$`)
+var spoolFile = regexp.MustCompile(`^(capture|candidate)-[A-Z2-7]{26,}\.(tmp|enc)$`)
 
 func OpenSpool(dir string, key []byte, limit int64) (*Spool, error) {
 	if dir == "" || len(key) != 32 || limit <= 0 {
@@ -95,16 +100,18 @@ func OpenSpool(dir string, key []byte, limit int64) (*Spool, error) {
 			return nil, err
 		}
 		expires := stat.ModTime().Add(spoolTTL)
-		if strings.HasSuffix(file.Name(), ".tmp") || !expires.After(time.Now()) {
-			if err := os.Remove(filepath.Join(dir, file.Name())); err != nil {
-				common.SysError(common.LogText("Could not remove expired archive capture"))
-				s.used += stat.Size()
-				s.entries = append(s.entries, spoolEntry{name: file.Name(), size: stat.Size(), remove: true})
+		expired := strings.HasSuffix(file.Name(), ".tmp") || !expires.After(time.Now())
+		if expired {
+			if err := os.Remove(filepath.Join(dir, file.Name())); err == nil {
+				continue
 			}
-			continue
+			common.SysError(common.LogText("Could not remove expired archive capture"))
 		}
 		s.used += stat.Size()
-		s.entries = append(s.entries, spoolEntry{name: file.Name(), size: stat.Size(), expires: expires, replay: true})
+		if strings.HasPrefix(file.Name(), "candidate-") {
+			s.candidateBytes += stat.Size()
+		}
+		s.entries = append(s.entries, spoolEntry{name: file.Name(), size: stat.Size(), expires: expires, replay: true, remove: expired})
 	}
 	return s, nil
 }
@@ -125,7 +132,18 @@ func (s *Spool) Put(c Capture) error {
 	if size > s.limit-s.used {
 		return errors.New("archive spool full")
 	}
-	name := "capture-" + rand.Text() + ".enc"
+	// The authenticated filename keeps unclassified jobs invisible to
+	// older workers if the gateway is rolled back with a nonempty queue.
+	prefix := "capture-"
+	if c.WaitForVideo {
+		// A backlog of slow or non-video jobs must leave at least half
+		// of the spool available to confirmed videos.
+		if size > s.limit/2-s.candidateBytes {
+			return errors.New("unclassified archive spool full")
+		}
+		prefix = "candidate-"
+	}
+	name := prefix + rand.Text() + ".enc"
 	buf := make([]byte, 0, size)
 	buf = append(buf, meta...)
 	buf = append(buf, '\n')
@@ -151,6 +169,9 @@ func (s *Spool) Put(c Capture) error {
 		return err
 	}
 	s.used += size
+	if c.WaitForVideo {
+		s.candidateBytes += size
+	}
 	s.entries = append(s.entries, spoolEntry{name: name, size: size, expires: time.Now().Add(spoolTTL)})
 	select {
 	case s.wake <- struct{}{}:
@@ -196,6 +217,7 @@ func (s *Spool) deliver(ctx context.Context, entry spoolEntry, upload func(conte
 	}
 	c.Body = body
 	c.Replay = entry.replay
+	c.WaitForVideo = strings.HasPrefix(entry.name, "candidate-")
 	attempt, cancel := context.WithTimeout(ctx, min(time.Until(entry.expires), 5*time.Minute))
 	defer cancel()
 	return upload(attempt, c)
@@ -237,7 +259,13 @@ func (s *Spool) drain(ctx context.Context, upload func(context.Context, Capture)
 			continue
 		}
 		if !entry.remove && now.Before(entry.expires) {
-			entry.remove = s.deliver(ctx, entry, upload) == nil
+			err := s.deliver(ctx, entry, upload)
+			if errors.Is(err, ErrAwaitingResult) {
+				entry.retry = time.Now().Add(30 * time.Second)
+				pending = append(pending, entry)
+				continue
+			}
+			entry.remove = err == nil
 			entry.replay = true
 		}
 		if !entry.remove && !time.Now().Before(entry.expires) {
@@ -249,6 +277,9 @@ func (s *Spool) drain(ctx context.Context, upload func(context.Context, Capture)
 			if err == nil || errors.Is(err, os.ErrNotExist) {
 				s.mu.Lock()
 				s.used -= entry.size
+				if strings.HasPrefix(entry.name, "candidate-") {
+					s.candidateBytes -= entry.size
+				}
 				s.mu.Unlock()
 				continue
 			}

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	archive "github.com/QuantumNous/new-api/integrations/nexora_archive"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -890,18 +892,23 @@ func (archiveVideoBatch) BuildContentRequest(_ context.Context, _ *model.Task, k
 }
 
 func TestArchiveVideoArtifactsPreserveProviderOrder(t *testing.T) {
-	artifacts := []types.TaskArtifact{{Type: "image", Key: "poster"}, {Type: "video", Key: "v2"}, {Type: "video", Key: "v1"}}
+	artifacts := []types.TaskArtifact{
+		{Type: "image", Key: "poster"}, {Type: "video", Key: "v2"},
+		{Type: "file", Key: "notes", MimeType: "text/plain"}, {Type: "file", Key: "v3", MimeType: "video/mp4; codecs=avc1"},
+		{Type: "video", Key: "v1"},
+	}
 	var videos []string
 	collect := func(artifact types.TaskArtifact, r io.Reader) error {
 		raw, err := io.ReadAll(r)
 		assert.Equal(t, artifact.Key, string(raw))
+		assert.Equal(t, "video", artifact.Type)
 		videos = append(videos, string(raw))
 		return err
 	}
 	task := &model.Task{Status: model.TaskStatusSuccess}
 	require.NoError(t, archiveVideoArtifacts(t.Context(), task, artifacts, archiveVideoBatch{}, 16, collect))
 	require.Error(t, archiveVideoArtifacts(t.Context(), task, artifacts[:1], archiveVideoBatch{}, 16, collect))
-	assert.Equal(t, []string{"v2", "v1"}, videos)
+	assert.Equal(t, []string{"v2", "v3", "v1"}, videos)
 }
 
 func TestArchiveVideoRejectsIncompleteDownloads(t *testing.T) {
@@ -1106,6 +1113,26 @@ func localArchiveStore(t *testing.T) *archive.Store {
 }
 
 func TestNexoraArchiveSubmissionThroughExport(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, action, platform, body string
+	}{
+		{"standard", "/v1/videos", constant.TaskActionImageToVideo, "video-test",
+			`{"model":"plugin-model","prompt":"a landscape","seconds":8,"ratio":"16:9","images":["data:image/png;base64,aW1hZ2U="],"api_key":"never-persist-this"}`},
+		{"native", "/api/v1/services/aigc/video-generation/video-synthesis", constant.TaskActionImageToVideo, "alibaba",
+			`{"model":"happywan-prime","input":{"prompt":"a landscape","media":[{"type":"first_frame","url":"data:image/png;base64,aW1hZ2U="}]},"parameters":{"duration":8,"ratio":"16:9"},"api_key":"never-persist-this"}`},
+		{"new_route", "/future/render", "video_extension", "future-video",
+			`{"prompt":"a landscape","ratio":"16:9","first_frame_image":"data:image/png;base64,aW1hZ2U="}`},
+		{"artifact_only", "/future/jobs", "generate", "google",
+			`{"instances":[{"prompt":"a landscape","image":{"bytesBase64Encoded":"aW1hZ2U=","mimeType":"image/png"}}],"parameters":{"aspectRatio":"16:9"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testArchiveSubmission(t, tc.path, tc.action, tc.platform, tc.body)
+		})
+	}
+}
+
+func testArchiveSubmission(t *testing.T, path, action, platform, body string) {
+	t.Helper()
 	oldDB, oldArchive, oldLogs := model.DB, nexoraArchive, common.LogConsumeEnabled
 	t.Cleanup(func() { model.DB, nexoraArchive, common.LogConsumeEnabled = oldDB, oldArchive, oldLogs })
 	model.DB, _ = openTaskDialectDatabase(t, &model.Task{}, &model.NexoraArchive{}, &model.User{}, &model.Channel{})
@@ -1114,25 +1141,64 @@ func TestNexoraArchiveSubmissionThroughExport(t *testing.T) {
 	key := bytes.Repeat([]byte{7}, 32)
 	spool, err := archive.OpenSpool(dir, key, 1<<20)
 	require.NoError(t, err)
-	a := &videoArchive{store: localArchiveStore(t), groups: archiveScope("internal"), spool: spool, handoffs: make(chan struct{}, 1)}
+	a := &videoArchive{store: localArchiveStore(t), groups: archiveScope("internal"), spool: spool, handoffs: make(chan struct{}, 1), candidates: make(chan struct{}, 1)}
 	nexoraArchive = a
 	c := taskSubmissionTestContext()
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"plugin-model","prompt":"a landscape","seconds":8,"ratio":"16:9","images":["data:image/png;base64,aW1hZ2U="],"api_key":"never-persist-this"}`))
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Request.Header.Set("Authorization", "Bearer secret")
 	var events []string
 	info := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
 	assert.Nil(t, beginVideoArchive(c, info))
 	info.UsingGroup = "internal"
-	outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+	if platform == "future-video" {
+		info.TokenGroup, info.UsingGroup = "auto", "auto"
+	}
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		body, readErr := io.ReadAll(c.Request.Body)
 		require.NoError(t, readErr)
 		assert.Contains(t, string(body), "a landscape")
-		return &relay.TaskSubmitResult{UpstreamTaskID: "provider-only", Platform: "video-test"}, nil
+		info.UsingGroup = "internal"
+		info.Action = action
+		if platform == "alibaba" || platform == "google" {
+			plugin, ok := pluginruntime.DefaultRegistry.Get(platform)
+			require.True(t, ok)
+			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Plugin: plugin})
+		}
+		return &relay.TaskSubmitResult{UpstreamTaskID: "provider-only", Platform: constant.TaskPlatform(platform)}, nil
 	})
 	require.Nil(t, taskErr)
 	require.NotNil(t, outcome)
 	common.CleanupBodyStorage(c)
+	task := outcome.Task
+	complete := func() {
+		task.Status = model.TaskStatusSuccess
+		task.FinishTime = 123
+		if taskHasPluginExecution(task) {
+			allowPrivateTaskMediaTest(t)
+			previousCache := common.MemoryCacheEnabled
+			common.MemoryCacheEnabled = false
+			t.Cleanup(func() { common.MemoryCacheEnabled = previousCache })
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/mp4")
+				_, _ = io.WriteString(w, "video")
+			}))
+			t.Cleanup(server.Close)
+			channelType := constant.ChannelTypeAli
+			if platform == "google" {
+				channelType = constant.ChannelTypeGemini
+				task.SetData(map[string]any{"response": map[string]any{"generateVideoResponse": map[string]any{
+					"generatedSamples": []any{map[string]any{"video": map[string]any{"uri": server.URL}}},
+				}}})
+			} else {
+				task.SetData(map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "video_url": server.URL}})
+			}
+			require.NoError(t, model.DB.Create(&model.Channel{Id: task.ChannelId, Name: platform, Key: "fixture", BaseURL: &server.URL, Type: channelType, Status: common.ChannelStatusEnabled}).Error)
+		} else {
+			task.PrivateData.ResultURL = "data:video/mp4;base64,dmlkZW8="
+		}
+		require.NoError(t, model.DB.Save(task).Error)
+	}
 	// Restart between acceptance and material upload, using only the local spool.
 	recovered, err := archive.OpenSpool(dir, key, 1<<20)
 	require.NoError(t, err)
@@ -1142,6 +1208,13 @@ func TestNexoraArchiveSubmissionThroughExport(t *testing.T) {
 	recovered.Run(ctx, func(_ context.Context, captured archive.Capture) error {
 		first = false
 		defer cancel()
+		if platform == "google" {
+			require.ErrorIs(t, a.upload(t.Context(), captured), archive.ErrAwaitingResult)
+			items, err := model.PendingNexoraArchives(t.Context(), time.Now().Unix(), 10)
+			require.NoError(t, err)
+			require.Empty(t, items)
+			complete()
+		}
 		require.NoError(t, a.upload(t.Context(), captured))
 		require.NoError(t, a.upload(t.Context(), captured))
 		return nil
@@ -1150,12 +1223,9 @@ func TestNexoraArchiveSubmissionThroughExport(t *testing.T) {
 	items, err := model.PendingNexoraArchives(t.Context(), time.Now().Unix(), 10)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
-	task := outcome.Task
-	task.Action = constant.TaskActionImageToVideo
-	task.Status = model.TaskStatusSuccess
-	task.FinishTime = 123
-	task.PrivateData.ResultURL = "data:video/mp4;base64,dmlkZW8="
-	require.NoError(t, model.DB.Save(task).Error)
+	if task.Status != model.TaskStatusSuccess {
+		complete()
+	}
 	require.NoError(t, a.process(t.Context(), items[0]))
 	var entry model.NexoraArchive
 	require.NoError(t, model.DB.First(&entry, items[0].ID).Error)
@@ -1187,6 +1257,60 @@ func TestNexoraArchiveSubmissionThroughExport(t *testing.T) {
 	assert.NotContains(t, files["信息.json"], "provider-only")
 	assert.Contains(t, files["信息.json"], "16:9")
 	require.Error(t, a.store.Export(t.Context(), task.UserId+1, []string{task.TaskID}, dest+".zip", archive.ExportOptions{Day: day}))
+}
+
+func TestNexoraArchiveNonVideoTasks(t *testing.T) {
+	oldArchive := nexoraArchive
+	t.Cleanup(func() { nexoraArchive = oldArchive })
+	dir := filepath.Join(t.TempDir(), "queue")
+	spool, err := archive.OpenSpool(dir, make([]byte, 32), 1<<20)
+	require.NoError(t, err)
+	a := &videoArchive{store: localArchiveStore(t), groups: archiveScope("internal"), spool: spool, handoffs: make(chan struct{}, 1), candidates: make(chan struct{}, 1)}
+	nexoraArchive = a
+	info := &relaycommon.RelayInfo{UsingGroup: "internal"}
+	for _, path := range []string{"/v1/images/generations", "/pg/images/edits", "/v1/audio/speech", "/v1/responses", "/v1/chat/completions"} {
+		c := taskSubmissionTestContext()
+		c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"prompt":"private"}`))
+		require.Nil(t, beginVideoArchive(c, info))
+	}
+	task := setupPrivateChannelMediaTest(t)
+	task.Group = "internal"
+	task.SubmitTime = time.Now().Unix()
+	for _, action := range []string{"t2i", "i2i", "video_to_image", "text_to_audio", "audio_to_text"} {
+		c := taskSubmissionTestContext()
+		c.Request = httptest.NewRequest(http.MethodPost, "/custom/generate", strings.NewReader(`{"prompt":"private"}`))
+		request := beginVideoArchive(c, info)
+		require.NotNil(t, request)
+		task.Action = action
+		request.commit(task)
+		require.NoError(t, request.reader.Close())
+		common.CleanupBodyStorage(c)
+	}
+	c := taskSubmissionTestContext()
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"prompt":"private"}`))
+	info.TokenGroup = "auto"
+	request := beginVideoArchive(c, info)
+	require.NotNil(t, request)
+	task.Action, task.Group = constant.TaskActionTextToVideo, "outside"
+	request.commit(task)
+	require.NoError(t, request.reader.Close())
+	common.CleanupBodyStorage(c)
+	task.Group = "internal"
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, files)
+
+	// Unknown actions with no video artifact never touch object storage or
+	// the archive status table, even when resuming a capture after a restart.
+	task.Action = "generate"
+	task.SetData(map[string]any{"response": map[string]any{}})
+	require.NoError(t, model.DB.Save(task).Error)
+	a.store = nil
+	capture := archive.Capture{ID: task.ID, UserID: task.UserId, ChannelID: task.ChannelId, TaskID: task.TaskID, Group: task.Group, WaitForVideo: true, Replay: true}
+	require.NoError(t, a.upload(t.Context(), capture))
+	task.Status = model.TaskStatusFailure
+	require.NoError(t, model.DB.Save(task).Error)
+	require.NoError(t, a.upload(t.Context(), capture))
 }
 
 func TestNexoraArchiveInputRecovery(t *testing.T) {

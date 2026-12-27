@@ -140,25 +140,28 @@ func (p *inputParser) form(reader *multipart.Reader) error {
 
 // Match snake_case, camelCase and multipart arrays such as images[0].
 func fieldName(s string) string {
-	if strings.HasSuffix(s, "]") {
-		s = strings.TrimRight(s, "[]0123456789")
+	if base, index, ok := strings.Cut(s, "["); ok && strings.HasSuffix(index, "]") && strings.Trim(index, "[]0123456789") == "" {
+		s = base
 	}
 	return strings.ToLower(strings.ReplaceAll(s, "_", ""))
 }
 
 func mediaField(name string) (Reference, bool) {
 	switch name {
-	case "firstframe", "firstframeurl", "firstframeimage", "firstframeimageurl", "startframe", "startimage", "firstframeimg":
+	case "firstframe", "firstframeurl", "firstframeimage", "firstframeimageurl", "startframe", "startimage", "firstframeimg", "firstframeimgurl":
 		return Reference{Kind: "image", Role: "first_frame"}, true
-	case "lastframe", "lastframeurl", "lastframeimage", "lastframeimageurl", "endframe", "endimage", "lastframeimg":
+	case "lastframe", "lastframeurl", "lastframeimage", "lastframeimageurl", "endframe", "endimage", "lastframeimg", "lastframeimgurl", "imagetail":
 		return Reference{Kind: "image", Role: "last_frame"}, true
-	case "image", "images", "img", "imgurl", "imageurl", "imageurls", "inputimage", "inputimages", "inputimageurl", "inputimageurls", "referenceimage", "referenceimages", "referenceimageurl", "referenceimageurls", "imagebase64":
+	case "image", "images", "img", "imgurl", "imageurl", "imageurls", "imagelist", "imagebase64", "promptimage",
+		"inputimage", "inputimages", "inputimageurl", "inputimageurls", "referenceimage", "referenceimages", "referenceimageurl", "referenceimageurls":
 		return Reference{Kind: "image"}, true
-	case "video", "videos", "videourl", "videourls", "inputvideo", "inputvideos", "inputvideourl", "inputvideourls", "referencevideo", "referencevideos", "referencevideourl", "referencevideourls", "sourcevideo", "sourcevideourl":
+	case "video", "videos", "videourl", "videourls", "videolist", "sourcevideo", "sourcevideourl",
+		"inputvideo", "inputvideos", "inputvideourl", "inputvideourls", "referencevideo", "referencevideos", "referencevideourl", "referencevideourls":
 		return Reference{Kind: "video"}, true
-	case "audio", "audios", "audiourl", "audiourls", "inputaudio", "inputaudios", "inputaudiourl", "inputaudiourls", "referenceaudio", "referenceaudios", "referenceaudiourl", "referenceaudiourls":
+	case "audio", "audios", "audiourl", "audiourls", "audiolist",
+		"inputaudio", "inputaudios", "inputaudiourl", "inputaudiourls", "referenceaudio", "referenceaudios", "referenceaudiourl", "referenceaudiourls":
 		return Reference{Kind: "audio"}, true
-	case "reference", "references", "inputreference", "inputreferences", "media", "medias", "files", "file", "assets", "inlinedata":
+	case "reference", "references", "inputreference", "inputreferences", "media", "medias", "files", "file", "assets", "inlinedata", "filedata":
 		return Reference{Role: "reference"}, true
 	}
 	return Reference{}, false
@@ -171,6 +174,11 @@ func (p *inputParser) visit(v ojson.Result, hint Reference, depth int) error {
 		return errInputLimit
 	}
 	if v.IsObject() {
+		// Some mixed media arrays include text alongside files. A URL in
+		// a text part is not a media source.
+		if hint.Kind == "" && hint.Role == "reference" && v.Get("type").Str == "text" {
+			return p.field("text", v.Get("text"), Reference{}, depth)
+		}
 		for _, key := range []string{"type", "role"} {
 			if h, ok := mediaField(fieldName(v.Get(key).Str)); ok {
 				if h.Kind != "" {
@@ -181,12 +189,14 @@ func (p *inputParser) visit(v ojson.Result, hint Reference, depth int) error {
 				}
 			}
 		}
-		if mt := mediaMIME(v.Get("mime_type").Str); mt != "" {
-			hint.MIME = mt
-		} else if mt := mediaMIME(v.Get("mimeType").Str); mt != "" {
-			hint.MIME = mt
+		for _, key := range []string{"mime_type", "mimeType", "media_type"} {
+			if mt := mediaMIME(v.Get(key).Str); mt != "" {
+				hint.MIME = mt
+				break
+			}
 		}
 	}
+	before := len(p.References)
 	var err error
 	v.ForEach(func(k, value ojson.Result) bool {
 		if v.IsArray() {
@@ -196,12 +206,17 @@ func (p *inputParser) visit(v ojson.Result, hint Reference, depth int) error {
 		}
 		return err == nil
 	})
+	// A declared media object with an unrecognised source must not silently
+	// disappear from an otherwise complete archive or shift later references.
+	if err == nil && depth > 0 && v.IsObject() && (hint.Kind != "" || hint.Role != "") && len(p.References) == before {
+		return errInvalidMedia
+	}
 	return err
 }
 
 func (p *inputParser) field(name string, value ojson.Result, hint Reference, depth int) error {
 	switch name {
-	case "prompt", "text":
+	case "prompt", "text", "prompttext":
 		if value.Type != ojson.String || value.Str == "" {
 			return nil
 		}
@@ -213,19 +228,33 @@ func (p *inputParser) field(name string, value ojson.Result, hint Reference, dep
 		}
 		p.prompt.WriteString(promptSecrets.ReplaceAllString(value.Str, "[redacted]"))
 		return nil
-	case "content", "input", "metadata", "parameters", "extrabody", "instances", "parts":
+	case "content", "contents", "input", "metadata", "parameters", "extrabody", "instances", "parts", "multiprompt":
 		if value.Type == ojson.String && !strings.HasPrefix(strings.TrimSpace(value.Str), "{") && !strings.HasPrefix(strings.TrimSpace(value.Str), "[") {
 			return nil
 		}
-		return p.value(value, Reference{}, depth)
+		if name != "multiprompt" {
+			return p.value(value, Reference{}, depth)
+		}
+		// Per-shot durations and other local options must not overwrite
+		// the requested duration and settings for the entire video.
+		settings := p.Parameters
+		p.Parameters = make(map[string]any)
+		err := p.value(value, Reference{}, depth)
+		p.Parameters = settings
+		return err
 	case "assetid", "fileid":
 		if value.Str == "" {
 			return nil
 		}
 		hint.AssetID = value.Str
 		return p.addReference(hint)
-	case "url", "uri", "data", "base64", "source":
-		if hint.Kind == "" && hint.MIME == "" && hint.Role == "" {
+	case "data", "base64", "bytesbase64encoded":
+		if hint.MIME != "" {
+			return p.value(value, hint, depth)
+		}
+		fallthrough
+	case "url", "uri", "source", "fileuri":
+		if hint.Kind == "" && hint.Role == "" {
 			return nil
 		}
 		return p.value(value, hint, depth)
@@ -267,7 +296,7 @@ func (p *inputParser) parameter(name string, value ojson.Result) {
 		case "m2v", "t2v", "i2v", "v2v", "r2v", "upscale", "first_last_frame", "reference":
 			p.Parameters[name] = strings.Clone(text)
 		}
-	case "duration", "seconds", "fps", "n", "seed", "watermark", "generateaudio", "camerafixed", "promptextend":
+	case "duration", "durationseconds", "seconds", "fps", "n", "seed", "watermark", "generateaudio", "camerafixed", "promptextend":
 		var scalar any
 		if common.UnmarshalJsonStr(text, &scalar) != nil {
 			return
@@ -275,6 +304,8 @@ func (p *inputParser) parameter(name string, value ojson.Result) {
 		switch scalar.(type) {
 		case bool, float64:
 			switch name {
+			case "durationseconds":
+				name = "duration"
 			case "generateaudio":
 				name = "generate_audio"
 			case "camerafixed":
@@ -300,6 +331,11 @@ func (p *inputParser) value(v ojson.Result, hint Reference, depth int) error {
 			return errInvalidInput
 		}
 		return p.visit(ojson.Parse(s), hint, depth+1)
+	}
+	// Plain strings in structural arrays such as parts or contents have
+	// no declared media role. In particular, do not follow arbitrary links.
+	if hint.Kind == "" && hint.Role == "" && hint.MIME == "" {
+		return nil
 	}
 	switch {
 	case strings.HasPrefix(s, "https://"), strings.HasPrefix(s, "http://"):

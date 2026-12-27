@@ -65,6 +65,58 @@ func TestParseVideoInput(t *testing.T) {
 			},
 		},
 		{
+			name:   "native image to video",
+			body:   `{"model":"happywan","input":{"prompt":"湖面","media":[{"type":"first_frame","url":"https://cdn.invalid/first"},{"type":"reference_audio","url":"https://cdn.invalid/voice"},{"type":"last_frame","url":"https://cdn.invalid/last"}]},"parameters":{"duration":5,"resolution":"720p","ratio":"16:9","watermark":false}}`,
+			prompt: "湖面",
+			params: map[string]any{"duration": float64(5), "resolution": "720p", "ratio": "16:9", "watermark": false},
+			refs: []Reference{
+				{Kind: "image", Role: "first_frame", URL: "https://cdn.invalid/first"},
+				{Kind: "audio", Role: "reference_audio", URL: "https://cdn.invalid/voice"},
+				{Kind: "image", Role: "last_frame", URL: "https://cdn.invalid/last"},
+			},
+		},
+		{
+			name:   "mixed text and typed media",
+			body:   `{"input":{"media":[{"type":"text","text":"lake","url":"https://ignore.invalid/text"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}}]},"metadata":{"media_type":"video/mp4","url":"https://ignore.invalid/callback"}}`,
+			prompt: "lake",
+			params: map[string]any{},
+			refs:   []Reference{{Kind: "image", Role: "reference_image", MIME: "image/png", Data: []byte("a")}},
+		},
+		{
+			name:   "nested video instances and typed inline media",
+			body:   `{"instances":[{"prompt":"sun","image":{"bytesBase64Encoded":"YQ==","mimeType":"image/png"},"lastFrame":{"bytesBase64Encoded":"Yg==","mimeType":"image/jpeg"},"referenceImages":[{"image":{"bytesBase64Encoded":"YQ==","mimeType":"image/png"},"referenceType":"asset"}]}],"parameters":{"aspectRatio":"9:16","durationSeconds":8,"storageUri":"https://ignore.invalid/output"}}`,
+			prompt: "sun",
+			params: map[string]any{"aspect_ratio": "9:16", "duration": float64(8)},
+			refs: []Reference{
+				{Kind: "image", Role: "reference_image", MIME: "image/png", Data: []byte("a")},
+				{Kind: "image", Role: "last_frame", MIME: "image/jpeg", Data: []byte("b")},
+				{Kind: "image", Role: "reference_image", MIME: "image/png", Data: []byte("a")},
+			},
+		},
+		{
+			name:   "media lists and per shot prompts",
+			body:   `{"duration":7,"multi_prompt":[{"prompt":"first","duration":3},{"prompt":"last","duration":4}],"image_list":[{"image_url":"https://cdn.invalid/start"}],"image_tail":"https://cdn.invalid/end","video_list":[{"video_url":"https://cdn.invalid/video"}],"audio_list":[{"audio_url":"https://cdn.invalid/sound"}],"callback_url":"https://ignore.invalid/"}`,
+			prompt: "first\nlast",
+			params: map[string]any{"duration": float64(7)},
+			refs: []Reference{
+				{Kind: "image", Role: "reference_image", URL: "https://cdn.invalid/start"},
+				{Kind: "image", Role: "last_frame", URL: "https://cdn.invalid/end"},
+				{Kind: "video", Role: "reference_video", URL: "https://cdn.invalid/video"},
+				{Kind: "audio", Role: "reference_audio", URL: "https://cdn.invalid/sound"},
+			},
+		},
+		{
+			name:   "contents and parts",
+			body:   `{"contents":[{"parts":[{"text":"wave"},"https://ignore.invalid/link",{"inlineData":{"mimeType":"image/webp","data":"YQ=="}},{"fileData":{"mimeType":"video/mp4","fileUri":"https://cdn.invalid/clip"}},{"mimeType":"audio/wav","data":"Yg=="}]}],"fileUri":"https://ignore.invalid/file","bytesBase64Encoded":"YQ=="}`,
+			prompt: "wave",
+			params: map[string]any{},
+			refs: []Reference{
+				{Kind: "image", Role: "reference_image", MIME: "image/webp", Data: []byte("a")},
+				{Kind: "video", Role: "reference_video", MIME: "video/mp4", URL: "https://cdn.invalid/clip"},
+				{Kind: "audio", Role: "reference_audio", MIME: "audio/wav", Data: []byte("b")},
+			},
+		},
+		{
 			name:   "dreamina m4a",
 			params: map[string]any{},
 			body:   `{"references":[{"type":"audio","url":"data:audio/x-m4a;base64,YWJj"},{"type":"audio","url":"data:audio/m4a;base64,ZGVm"}]}`,
@@ -118,6 +170,7 @@ func TestArchiveMultipart(t *testing.T) {
 	_, err = part.Write([]byte("C"))
 	require.NoError(t, err)
 	require.NoError(t, w.WriteField("api_key", "secret"))
+	require.NoError(t, w.WriteField("image_base64[0]", "data:image/png;base64,RA=="))
 	require.NoError(t, w.Close())
 	got, err := ParseInput(w.FormDataContentType(), buf.Bytes(), int64(buf.Len()))
 	require.NoError(t, err)
@@ -127,6 +180,7 @@ func TestArchiveMultipart(t *testing.T) {
 		{Kind: "image", Role: "reference_image", MIME: "image/png", Data: []byte("A")},
 		{Kind: "image", Role: "reference_image", MIME: "image/png", Data: []byte("B")},
 		{Kind: "video", Role: "reference_video", MIME: "video/mp4", Data: []byte("C")},
+		{Kind: "image", Role: "reference_image", MIME: "image/png", Data: []byte("D")},
 	}, got.References)
 	_, err = ParseInput(w.FormDataContentType(), buf.Bytes(), int64(buf.Len()-1))
 	assert.ErrorIs(t, err, errInputLimit)
@@ -136,6 +190,8 @@ func TestArchiveInputBoundaries(t *testing.T) {
 	for _, body := range []string{
 		`{"prompt":"secret"}{}`, `["invalid"]`, `{"image_url":"https://user:secret@example.com/file"}`,
 		`{"image_url":"data:image/png;base64,?secret"}`, `{"image_url":"file:///secret"}`,
+		`{"input":{"media":[{"type":"first_frame","url":"https://cdn.invalid/first"},{"type":"reference_video","unknown_source":"secret"}]}}`,
+		`{"instances":[{"image":{"gcsUri":"gs://secret/bucket"}}]}`,
 		`{"references":[` + strings.Repeat(`"https://example.com/secret",`, 128) + `"https://example.com/last"]}`,
 	} {
 		got, err := ParseInput("application/json", []byte(body), 64<<10)

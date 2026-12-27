@@ -218,3 +218,54 @@ func TestArchiveSpoolRetry(t *testing.T) {
 		assert.Empty(t, files)
 	})
 }
+
+func TestArchiveSpoolWaitForVideo(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "queue")
+	synctest.Test(t, func(t *testing.T) {
+		s, err := OpenSpool(dir, make([]byte, 32), 8192)
+		require.NoError(t, err)
+		candidate := Capture{ID: 1, WaitForVideo: true, Body: []byte("native")}
+		known := Capture{ID: 2, Body: []byte("standard")}
+		require.NoError(t, s.Put(candidate))
+		require.NoError(t, s.Put(known))
+		var delivered []Capture
+		upload := func(_ context.Context, c Capture) error {
+			delivered = append(delivered, c)
+			if len(delivered) == 1 {
+				return ErrAwaitingResult
+			}
+			return nil
+		}
+		s.drain(t.Context(), upload)
+		time.Sleep(5 * time.Second)
+		s.drain(t.Context(), upload)
+		require.Equal(t, []Capture{candidate, known}, delivered)
+		time.Sleep(25 * time.Second)
+		s.drain(t.Context(), upload)
+		require.Equal(t, []Capture{candidate, known, candidate}, delivered)
+		files, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		assert.Empty(t, files)
+	})
+}
+
+func TestArchiveSpoolReservesSpaceForConfirmedVideo(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "queue")
+	key := make([]byte, 32)
+	s, err := OpenSpool(dir, key, 4096)
+	require.NoError(t, err)
+	c := Capture{ID: 1, WaitForVideo: true, Body: bytes.Repeat([]byte("a"), 1200)}
+	require.NoError(t, s.Put(c))
+	s, err = OpenSpool(dir, key, 4096)
+	require.NoError(t, err)
+	require.Error(t, s.Put(c))
+	require.NoError(t, s.Put(Capture{ID: 2, Body: c.Body}))
+	var jobs []int64
+	s.drain(t.Context(), func(_ context.Context, got Capture) error {
+		jobs = append(jobs, got.ID)
+		assert.Equal(t, got.ID == 1, got.WaitForVideo)
+		return nil
+	})
+	require.ElementsMatch(t, []int64{1, 2}, jobs)
+	require.NoError(t, s.Put(c))
+}

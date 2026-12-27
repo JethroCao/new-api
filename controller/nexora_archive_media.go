@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -30,7 +31,9 @@ func archiveTaskVideos(ctx context.Context, task *model.Task, maxBytes int64, co
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if legacyVideoAvailable(task) {
+	// The archive admits non-plugin jobs only for video routes, actions
+	// or explicit video models. Keep public legacy download rules unchanged.
+	if !taskHasPluginExecution(task) && task.Platform != constant.TaskPlatformSuno && strings.TrimSpace(task.GetResultURL()) != "" {
 		descriptor := &relaychannel.TaskContentRequest{URL: task.GetResultURL(), Method: http.MethodGet, Credentialless: true}
 		return archiveVideo(ctx, task, types.TaskArtifact{Key: "video", Type: "video"}, descriptor, maxBytes, consume)
 	}
@@ -49,11 +52,23 @@ func archiveTaskVideos(ctx context.Context, task *model.Task, maxBytes int64, co
 	return archiveVideoArtifacts(ctx, task, artifacts, provider, maxBytes, consume)
 }
 
+func isArchiveVideo(artifact types.TaskArtifact) bool {
+	if artifact.Type != "file" {
+		return artifact.Type == "video"
+	}
+	mt, err := archiveMediaType(artifact.MimeType)
+	return err == nil && strings.HasPrefix(mt, "video/")
+}
+
 func archiveVideoArtifacts(ctx context.Context, task *model.Task, artifacts []types.TaskArtifact, provider relaychannel.TaskContentRequestProvider, maxBytes int64, consume func(types.TaskArtifact, io.Reader) error) error {
 	found := false
 	for _, artifact := range artifacts {
-		if artifact.Type != "video" {
+		if !isArchiveVideo(artifact) {
 			continue
+		}
+		if artifact.Type == "file" {
+			artifact.Type = "video"
+			artifact.MimeType, _ = archiveMediaType(artifact.MimeType)
 		}
 		if err := ctx.Err(); err != nil {
 			return err

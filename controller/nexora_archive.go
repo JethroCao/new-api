@@ -10,13 +10,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	archive "github.com/QuantumNous/new-api/integrations/nexora_archive"
 	"github.com/QuantumNous/new-api/model"
+	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -28,11 +32,12 @@ const (
 )
 
 type videoArchive struct {
-	store    *archive.Store
-	spool    *archive.Spool
-	groups   map[string]bool
-	models   map[string]bool
-	handoffs chan struct{}
+	store      *archive.Store
+	spool      *archive.Spool
+	groups     map[string]bool
+	models     map[string]bool
+	handoffs   chan struct{}
+	candidates chan struct{}
 }
 
 // Set once, before any handlers or schedulers start.
@@ -91,26 +96,41 @@ func openVideoArchive() (*videoArchive, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &videoArchive{store: store, spool: spool, groups: groups, models: archiveScope(os.Getenv("NEXORA_ARCHIVE_MODELS")), handoffs: make(chan struct{}, 2)}, nil
+	return &videoArchive{
+		store: store, spool: spool, groups: groups, models: archiveScope(os.Getenv("NEXORA_ARCHIVE_MODELS")),
+		handoffs: make(chan struct{}, 2), candidates: make(chan struct{}, 1),
+	}, nil
 }
 
 type archiveRequest struct {
 	reader      io.ReadCloser
 	size        int64
 	contentType string
+	video       bool
 }
 
 // Observe the input before a request plugin can replace it. A separate reader
 // survives cache replacement without advancing the caller's cursor.
 func beginVideoArchive(c *gin.Context, info *relaycommon.RelayInfo) *archiveRequest {
 	a := nexoraArchive
-	if a == nil || info == nil || !a.groups[info.UsingGroup] || c.Request.Method != http.MethodPost {
+	if a == nil || info == nil || c.Request.Method != http.MethodPost {
+		return nil
+	}
+	// An auto key may be routed to a different group on retry. Only the
+	// accepted task's group authorizes persisting the body in commit.
+	if !a.groups[info.UsingGroup] && info.UsingGroup != "auto" && info.TokenGroup != "auto" {
 		return nil
 	}
 	path := common.NormalizeRelayPath(c.Request.URL.Path)
-	if path != "/v1/videos" && path != "/v1/video/generations" && !(strings.HasPrefix(path, "/v1/videos/") && strings.HasSuffix(path, "/remix")) && !a.models[info.OriginModelName] {
+	endpoint, _ := common.GetContextKeyType[pluginruntime.PinnedEndpoint](c, pluginruntime.ContextKeyPinnedEndpoint)
+	if endpoint.Protocol == pluginruntime.ProtocolOpenAIImage || endpoint.Protocol == relaytypes.RelayFormatOpenAIResponses ||
+		strings.HasPrefix(path, "/v1/images/") || strings.HasPrefix(path, "/v1/audio/") || path == "/v1/responses" || path == "/v1/chat/completions" {
 		return nil
 	}
+	// Native routes don't necessarily declare the media type until the
+	// selected channel has accepted the task. Keep a reader, not a copy.
+	video := endpoint.Protocol == "openai_video" || path == "/v1/videos" || path == "/v1/video/generations" ||
+		(strings.HasPrefix(path, "/v1/videos/") && strings.HasSuffix(path, "/remix")) || a.models[info.OriginModelName]
 	storage, err := common.GetBodyStorage(c)
 	if err != nil || storage.Size() <= 0 || storage.Size() > archive.MaxCaptureBody {
 		common.SysError(common.LogText("Nexora archive skipped: input unavailable or over limit"))
@@ -121,19 +141,45 @@ func beginVideoArchive(c *gin.Context, info *relaycommon.RelayInfo) *archiveRequ
 		common.SysError(common.LogText("Nexora archive skipped: cannot read input"))
 		return nil
 	}
-	return &archiveRequest{reader: reader, size: storage.Size(), contentType: c.GetHeader("Content-Type")}
+	return &archiveRequest{reader: reader, size: storage.Size(), contentType: c.GetHeader("Content-Type"), video: video}
+}
+
+func archiveVideoAction(action string) bool {
+	switch action {
+	case "t2v", "i2v", "v2v", "m2v", "r2v", "first_last_frame", "video_edit", "video_extension", "video_generation", "generate_video", "video_upscale":
+		return true
+	}
+	return strings.HasSuffix(action, "_to_video")
 }
 
 // The only synchronous work after acceptance is a bounded encrypted handoff.
 // An archive failure cannot trigger an upstream resubmission.
 func (r *archiveRequest) commit(task *model.Task) {
 	a := nexoraArchive
-	if task == nil || task.Status == model.TaskStatusFailure || !task.ResultRetrievable() || !a.groups[task.Group] {
+	if task == nil || task.Status == model.TaskStatusFailure || !task.ResultRetrievable() || !a.groups[task.Group] || task.Platform == constant.TaskPlatformSuno {
 		return
 	}
+	action := strings.ToLower(strings.TrimSpace(task.Action))
+	switch action {
+	case "t2i", "i2i", "t2a", "tts", "image_generation", "image_edit", "audio_generation", "text_generation":
+		return
+	}
+	if strings.HasSuffix(action, "_to_image") || strings.HasSuffix(action, "_to_audio") || strings.HasSuffix(action, "_to_text") {
+		return
+	}
+	// Generic actions such as "generate" and "remix" are ambiguous on
+	// native routes. Only a typed artifact can confirm them as video.
+	waitForVideo := !r.video && !archiveVideoAction(action)
+	handoffs := a.handoffs
+	if waitForVideo {
+		if !taskHasPluginExecution(task) {
+			return
+		}
+		handoffs = a.candidates
+	}
 	select {
-	case a.handoffs <- struct{}{}:
-		defer func() { <-a.handoffs }()
+	case handoffs <- struct{}{}:
+		defer func() { <-handoffs }()
 	case <-time.After(250 * time.Millisecond):
 		common.SysError(common.LogText("Nexora archive handoff busy for row %d", task.ID))
 		return
@@ -150,6 +196,7 @@ func (r *archiveRequest) commit(task *model.Task) {
 	if err != nil || a.spool.Put(archive.Capture{
 		ID: task.ID, UserID: task.UserId, TaskID: task.TaskID, ChannelID: task.ChannelId, Group: task.Group, Day: delivery.Day,
 		Model: task.Properties.OriginModelName, Submitted: task.SubmitTime, ContentType: r.contentType, Body: data,
+		WaitForVideo: waitForVideo,
 	}) != nil {
 		common.SysError(common.LogText("Nexora archive handoff failed for row %d", task.ID))
 	}
@@ -168,6 +215,23 @@ func (a *videoArchive) upload(ctx context.Context, c archive.Capture) error {
 	}
 	if task == nil || task.Group != c.Group {
 		return nil
+	}
+	if c.WaitForVideo {
+		// Do not fetch references or write any OSS object until the plugin
+		// positively identifies a video. This also applies after a restart.
+		if !task.ResultRetrievable() || task.Status == model.TaskStatusFailure {
+			return nil
+		}
+		if task.Status != model.TaskStatusSuccess {
+			return archive.ErrAwaitingResult
+		}
+		artifacts, err := projectTaskArtifacts(task)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(artifacts, isArchiveVideo) {
+			return nil
+		}
 	}
 	if c.Day == "" {
 		delivery, err := a.store.DeliveryForTask(task)
