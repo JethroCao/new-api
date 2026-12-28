@@ -18,6 +18,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1228,4 +1229,73 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	sweepTimedOutTasks(context.Background())
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
+}
+
+func TestTaskPollingFailureLogIncludesChannelAndWarnLevel(t *testing.T) {
+	truncate(t)
+	common.SetLogLanguage("")
+	t.Cleanup(func() { common.SetLogLanguage("") })
+
+	var logBuf bytes.Buffer
+	common.LogWriterMu.Lock()
+	prevErrWriter := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &logBuf
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = prevErrWriter
+		common.LogWriterMu.Unlock()
+	})
+
+	const userID, tokenID, channelID = 3, 3, 3
+	const reason = "20005：There are insufficient credits."
+	seedUser(t, userID, 10_000)
+	seedToken(t, tokenID, userID, "sk-poll-warn-log", 7_000)
+	baseURL := "https://task.invalid"
+	ch := &model.Channel{
+		Id:      channelID,
+		Type:    constant.ChannelTypeSunoAPI,
+		Name:    "poll-warn-log",
+		Key:     "sk-task-channel",
+		Status:  common.ChannelStatusEnabled,
+		BaseURL: &baseURL,
+	}
+	require.NoError(t, model.DB.Create(ch).Error)
+
+	// Video single-task polling failure log
+	videoTask := makeTask(userID, channelID, 1_000, tokenID, BillingSourceWallet, 0)
+	videoTask.TaskID = "task_video_insufficient_credits"
+	videoTask.PrivateData.UpstreamTaskID = "upstream_video_insufficient_credits"
+	require.NoError(t, model.DB.Create(videoTask).Error)
+
+	videoAdaptor := &scriptedPollingAdaptor{parse: &relaycommon.TaskInfo{
+		Status: model.TaskStatusFailure,
+		Reason: reason,
+	}}
+	require.NoError(t, updateVideoSingleTask(context.Background(), videoAdaptor, ch, videoTask.GetUpstreamTaskID(), map[string]*model.Task{
+		videoTask.GetUpstreamTaskID(): videoTask,
+	}))
+
+	// Batch task polling failure log
+	batchTask := makeTask(userID, channelID, 1_000, tokenID, BillingSourceWallet, 0)
+	batchTask.TaskID = "task_batch_insufficient_credits"
+	batchTask.Platform = constant.TaskPlatformSuno
+	batchTask.PrivateData.UpstreamTaskID = "upstream_batch_insufficient_credits"
+	require.NoError(t, model.DB.Create(batchTask).Error)
+
+	batchAdaptor := &batchPollingAdaptor{results: map[string]*BatchTaskResult{
+		batchTask.GetUpstreamTaskID(): {TaskInfo: relaycommon.TaskInfo{
+			TaskID: batchTask.GetUpstreamTaskID(),
+			Status: model.TaskStatusFailure,
+			Reason: reason,
+		}},
+	}}
+	require.NoError(t, updateBatchTasks(context.Background(), batchAdaptor, channelID, []string{batchTask.GetUpstreamTaskID()}, map[string]*model.Task{
+		batchTask.GetUpstreamTaskID(): batchTask,
+	}))
+
+	output := logBuf.String()
+	assert.Contains(t, output, "[WARN]")
+	assert.Contains(t, output, "Task task_video_insufficient_credits (channel #3) failed: "+reason)
+	assert.Contains(t, output, "Task task_batch_insufficient_credits (channel #3) failed: "+reason)
 }
