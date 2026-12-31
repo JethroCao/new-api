@@ -150,7 +150,7 @@ export function validateConfig(input) {
   c.publicUrl = url.origin;
   for (const [key, min, max] of [['port', 1, 65535], ['pollMs', 1000, 60000], ['commandTimeoutMs', 1000, 600000],
     ['maxQueue', 1, 350], ['maxConcurrent', 1, 250], ['maxAdmissions', 1, 200], ['maxInputBytes', 1, 64 * 1024 * 1024], ['historyCacheSize', 1, 1000], ['maxMediaBytes', 1, 1073741824], ['mediaTTL', 60, 86400],
-    ['maxQueueWaitSeconds', 1, 1800], ['leaseSeconds', 1, 300], ['submitWorkers', 1, 12], ['pollWorkers', 1, 8], ['downloadWorkers', 1, 4], ['uploadWorkers', 1, 4], ['ossWorkers', 1, 4], ['inputPreparationWorkers', 1, 4], ['pollIntervalMs', 1000, 60000], ['catalogTTLms', 1000, 60000]]) {
+    ['maxQueueWaitSeconds', 1, 1800], ['leaseSeconds', 1, 300], ['submitWorkers', 1, 12], ['pollWorkers', 1, 8], ['downloadWorkers', 1, 4], ['uploadWorkers', 1, 8], ['ossWorkers', 1, 4], ['inputPreparationWorkers', 1, 4], ['pollIntervalMs', 1000, 60000], ['catalogTTLms', 1000, 60000]]) {
     if (!integer(c[key], min, max)) fail('invalid config ' + key);
   }
   if (!c.models || Array.isArray(c.models) || !Object.keys(c.models).length) fail('config models are required');
@@ -1415,7 +1415,7 @@ export class Bridge {
     const taskId = job.gatewayTaskId;
     if (!this.gatewayTaskReader || this.closed || Date.now() < this.timeoutCheckRetryAt ||
         job.status !== 'in_progress' || job.attention !== 'manual_recovery_required' ||
-        job.request.kind !== 'video' || job.context !== this.contextKey ||
+        !['video', 'image'].includes(job.request.kind) || job.context !== this.contextKey ||
         !UUID.test(job.submitId) || !job.timings?.submit_started_at_ms ||
         !/^task_[A-Za-z0-9_-]{1,160}$/.test(taskId) || hash(taskId) !== job.key ||
         job.billing?.request_id !== taskId || job.runConflict ||
@@ -1671,10 +1671,10 @@ export class Bridge {
       if (operation.submissionError) this.recordIssue(job,'query',operation.submissionError,'submission_uncertain');
       job.diagnostics.next_poll_at_ms = Date.now() + 60000;
       const resources = operation.resources ?? [];
-      if (outcome === 'unknown' && !isTerminalOperation(state) &&
-          ['20001','20070','40012'].includes(String(operation.submissionError?.code)) &&
+      if (outcome === 'unknown' && (!isTerminalOperation(state) || failedOperationStates.has(state)) &&
+          ['1','20001','20070','40012'].includes(String(operation.submissionError?.code)) &&
           !['accepted','in_progress'].includes(submission) &&
-          Array.isArray(resources) && resources.every(r => r?.state === 'pending')) {
+          Array.isArray(resources) && resources.every(r => r?.state === 'pending' || r?.state === 'failed')) {
         return this.saveUnconfirmed(job);
       }
       await this.save(job); return;

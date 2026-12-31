@@ -118,6 +118,69 @@ test('pending placeholders can be released after timeout but accepted work and o
   assert.deepEqual(jobs.map(j=>bridge.get(j.id).status),['failed','failed',...Array(6).fill('in_progress')]);
 });
 
+test('unconfirmed failed code=1 releases only after timeout_cleared and guards succeeded/running outputs',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:1800000000000});
+  const {bridge,submit,cli}=await fixture(t,{maxConcurrent:1,maxQueue:1});
+  const job=await submit('code1_failed');
+  job.status='in_progress';job.timings.submit_started_at_ms=Date.now();
+  let host='active';
+  let op={operationRef:job.submitId,state:'failed',submission:{state:'completed'},submissionOutcome:'unknown',
+    submissionError:{code:1,message:'The request could not be completed.'},
+    resources:[{resourceId:'r',state:'failed',serviceCode:1}]};
+  bridge.cli=async args=>args[0]==='operation'?op:cli(args);
+  bridge.gatewayTaskReader={inspect:async batch=>new Map(batch.map(({id})=>[id,host]))};
+
+  await bridge.processJob(job);
+  assert.equal(bridge.get(job.id).status,'in_progress');
+  assert.equal(bridge.get(job.id).attention,'manual_recovery_required');
+
+  host='timeout_cleared';
+  for(const [name,override] of [
+    ['succeeded operation',{state:'succeeded',resources:[{resourceId:'r',state:'failed',serviceCode:1}]}],
+    ['running resource',{resources:[{resourceId:'r',state:'running'}]}],
+    ['succeeded resource',{resources:[{resourceId:'r',state:'succeeded'}]}],
+  ]){
+    op={operationRef:job.submitId,state:'failed',submission:{state:'completed'},submissionOutcome:'unknown',
+      submissionError:{code:1,message:'The request could not be completed.'},...override};
+    await bridge.processJob(job);
+    assert.equal(bridge.get(job.id).status,'in_progress',name);
+  }
+
+  op={operationRef:job.submitId,state:'failed',submission:{state:'completed'},submissionOutcome:'unknown',
+    submissionError:{code:1,message:'The request could not be completed.'},
+    resources:[{resourceId:'r',state:'failed',serviceCode:1}]};
+  await bridge.processJob(job);
+  const receipt=bridge.get(job.id);
+  assert.equal(receipt.status,'failed');
+  assert.equal(receipt.error.code,'gateway_timeout_cleared');
+  assert.ok(receipt.diagnostics.polling_stopped_at_ms>0);
+  assert.equal(bridge.nextPoll.has(job.id),false);
+
+  const imgJob=await submit('code1_image_failed');
+  imgJob.request.kind='image';
+  imgJob.status='in_progress';imgJob.timings.submit_started_at_ms=Date.now();
+  op={operationRef:imgJob.submitId,state:'failed',submission:{state:'completed'},submissionOutcome:'unknown',
+    submissionError:{code:1,message:'The request could not be completed.'},
+    resources:[{resourceId:'r',state:'failed',serviceCode:1}]};
+  await bridge.processJob(imgJob);
+  const imgReceipt=bridge.get(imgJob.id);
+  assert.equal(imgReceipt.status,'failed');
+  assert.equal(imgReceipt.error.code,'gateway_timeout_cleared');
+  assert.ok(imgReceipt.diagnostics.polling_stopped_at_ms>0);
+  assert.equal(bridge.nextPoll.has(imgJob.id),false);
+
+  const next=await submit('after_release');
+  assert.equal(next.status,'queued');
+});
+
+test('validateConfig allows up to 8 uploadWorkers and rejects 9',()=>{
+  const base={token:'test-only-gateway-key-32-characters',dataDir:'/tmp/dreamina-cfg-test',cli:process.execPath,
+    projectId:'c2679e06-fce3-4b3c-9038-3729d426c2b8',userId:'123',space:'personal',publicUrl:'http://localhost:8787',
+    models:{'seedance_2.5':{kind:'video',model:'seedance_2.5',maxCredits:100}}};
+  assert.equal(validateConfig({...base,uploadWorkers:8}).uploadWorkers,8);
+  assert.throws(()=>validateConfig({...base,uploadWorkers:9}),/invalid config uploadWorkers/);
+});
+
 test('350 admitted jobs survive a partial gateway outage and dispatch at most 250 at once',async t=>{
   t.mock.timers.enable({apis:['Date'],now:100000});
   const {bridge,submit,calls,config}=await fixture(t,{storage:'database',maxConcurrent:250,maxQueue:350});
